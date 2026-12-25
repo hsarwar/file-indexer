@@ -317,6 +317,7 @@ struct FileIndexerApp {
     clear_index_confirmation_open: bool,
     status: String,
     scan_state: Option<ScanState>,
+    index_is_partial: bool,
     total_files: i64,
     last_scan_label: String,
     db_path_label: String,
@@ -367,7 +368,12 @@ struct SearchTab {
 
 struct ScanState {
     receiver: Receiver<ScanMessage>,
+    cancel: Arc<AtomicBool>,
     indexed_files: usize,
+    examined_entries: usize,
+    completed_roots: usize,
+    total_roots: usize,
+    saving: Option<(usize, usize)>,
 }
 
 struct PreviewTexture {
@@ -445,8 +451,18 @@ struct CardDurationState {
 }
 
 enum ScanMessage {
-    Progress { root: String, indexed_files: usize },
-    Completed { stats: ScanStats },
+    Progress {
+        root: String,
+        indexed_files: usize,
+        examined_entries: usize,
+        completed_roots: usize,
+    },
+    Saving { saved_files: usize, total_files: usize },
+    Completed {
+        stats: ScanStats,
+        saved_files: usize,
+        partial: bool,
+    },
     Failed { message: String },
 }
 
@@ -478,6 +494,7 @@ impl FileIndexerApp {
         let indexed_extensions_input = config.indexed_extensions.clone();
         let min_index_size_bytes_input = config.min_index_size_bytes.to_string();
         let total_files = db.total_files().unwrap_or_default();
+        let index_is_partial = db.index_is_partial().unwrap_or(false);
         let last_scan_label = format_last_scan(db.last_scan_unix_secs().ok().flatten());
         let root_scan_info = map_root_scan_info(db.root_scan_info().unwrap_or_default());
         let (card_preview_sender, card_preview_receiver) = mpsc::channel();
@@ -499,6 +516,7 @@ impl FileIndexerApp {
             clear_index_confirmation_open: false,
             status: "Ready".to_string(),
             scan_state: None,
+            index_is_partial,
             total_files,
             last_scan_label,
             db_path_label,
@@ -702,6 +720,7 @@ impl FileIndexerApp {
         match self.db.clear_index() {
             Ok(()) => {
                 self.total_files = 0;
+                self.index_is_partial = false;
                 self.last_scan_label = "Never".to_string();
                 self.root_scan_info.clear();
                 for tab in &mut self.tabs {
@@ -1207,6 +1226,7 @@ impl FileIndexerApp {
 
     fn reload_index_stats(&mut self) {
         self.total_files = self.db.total_files().unwrap_or_default();
+        self.index_is_partial = self.db.index_is_partial().unwrap_or(false);
         self.last_scan_label = format_last_scan(self.db.last_scan_unix_secs().ok().flatten());
         self.root_scan_info = map_root_scan_info(self.db.root_scan_info().unwrap_or_default());
     }
@@ -1327,30 +1347,52 @@ impl FileIndexerApp {
         };
 
         let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         self.status = "Starting scan...".to_string();
         self.scan_state = Some(ScanState {
             receiver,
+            cancel: Arc::clone(&cancel),
             indexed_files: 0,
+            examined_entries: 0,
+            completed_roots: 0,
+            total_roots: selected_roots.len(),
+            saving: None,
         });
 
         thread::spawn(move || {
-            let result = (|| -> Result<ScanStats> {
-                let (records, stats) =
-                    scanner::scan_roots(&selected_roots, &scan_filter, |root, indexed_files| {
+            let result = (|| -> Result<(ScanStats, usize, bool)> {
+                let scan = scanner::scan_roots(
+                    &selected_roots,
+                    &scan_filter,
+                    &cancel,
+                    |root, indexed_files, examined_entries, completed_roots| {
                         let _ = sender.send(ScanMessage::Progress {
                             root: root.to_string(),
                             indexed_files,
+                            examined_entries,
+                            completed_roots,
                         });
-                    });
+                    },
+                );
 
                 let db = IndexStore::new(db_path)?;
-                db.replace_all(&selected_roots, &records)?;
-                Ok(stats)
+                let total_files = scan.records.len();
+                let save_cancel = if scan.cancelled { None } else { Some(cancel.as_ref()) };
+                let (saved_files, partial) = db.replace_all(
+                    &scan.visited_roots,
+                    &scan.records,
+                    save_cancel,
+                    scan.cancelled,
+                    |saved_files| {
+                        let _ = sender.send(ScanMessage::Saving { saved_files, total_files });
+                    },
+                )?;
+                Ok((scan.stats, saved_files, partial))
             })();
 
             match result {
-                Ok(stats) => {
-                    let _ = sender.send(ScanMessage::Completed { stats });
+                Ok((stats, saved_files, partial)) => {
+                    let _ = sender.send(ScanMessage::Completed { stats, saved_files, partial });
                 }
                 Err(err) => {
                     let _ = sender.send(ScanMessage::Failed {
@@ -1372,17 +1414,33 @@ impl FileIndexerApp {
                     ScanMessage::Progress {
                         root,
                         indexed_files,
+                        examined_entries,
+                        completed_roots,
                     } => {
                         scan_state.indexed_files = indexed_files;
-                        self.status = format!("Scanning {root} ({indexed_files} files indexed)");
-                    }
-                    ScanMessage::Completed { stats } => {
-                        reload_index_stats = true;
+                        scan_state.examined_entries = examined_entries;
+                        scan_state.completed_roots = completed_roots;
                         self.status = format!(
-                            "Scan complete: {} files indexed, {} skipped",
-                            stats.indexed_files, stats.skipped_entries
+                            "Scanning {root} ({examined_entries} entries examined, {indexed_files} files found)"
                         );
-                        let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
+                    }
+                    ScanMessage::Saving { saved_files, total_files } => {
+                        scan_state.saving = Some((saved_files, total_files));
+                        self.status = format!("Saving index: {saved_files} of {total_files} files");
+                    }
+                    ScanMessage::Completed { stats, saved_files, partial } => {
+                        reload_index_stats = true;
+                        if partial {
+                            self.status = format!(
+                                "Warning: indexing cancelled. Partial index saved ({saved_files} files). Rebuild to finish."
+                            );
+                        } else {
+                            self.status = format!(
+                                "Scan complete: {} files indexed, {} skipped",
+                                stats.indexed_files, stats.skipped_entries
+                            );
+                            let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
+                        }
                         refresh_search = true;
                         clear_scan = true;
                     }
@@ -1404,6 +1462,42 @@ impl FileIndexerApp {
 
         if refresh_search {
             self.refresh_active_search();
+        }
+    }
+
+    fn cancel_scan(&mut self) {
+        if let Some(scan) = &self.scan_state {
+            scan.cancel.store(true, Ordering::Relaxed);
+            self.status = "Cancelling scan and saving the partial index...".to_string();
+        }
+    }
+
+    fn show_scan_progress(&mut self, ui: &mut egui::Ui) {
+        if let Some(scan) = &self.scan_state {
+            ui.add_space(8.0);
+            let cancelling = scan.cancel.load(Ordering::Relaxed);
+            if let Some((saved, total)) = scan.saving {
+                let fraction = if total == 0 {
+                    1.0
+                } else {
+                    saved as f32 / total as f32
+                };
+                ui.add(egui::ProgressBar::new(fraction).text(format!(
+                    "Saving index: {saved} / {total} files ({}%)", (fraction * 100.0) as usize
+                )));
+            } else {
+                let fraction = scan.completed_roots as f32 / scan.total_roots as f32;
+                ui.add(egui::ProgressBar::new(fraction).animate(true).text(format!(
+                    "Scanning drives: {} / {} complete; {} entries examined, {} files found",
+                    scan.completed_roots, scan.total_roots, scan.examined_entries, scan.indexed_files
+                )));
+            }
+            if ui.add_enabled(!cancelling, egui::Button::new("Cancel indexing")).clicked() {
+                self.cancel_scan();
+            }
+            if cancelling {
+                ui.label("Cancelling and saving partial results...");
+            }
         }
     }
 }
@@ -1449,6 +1543,14 @@ impl eframe::App for FileIndexerApp {
                                     ))
                                     .size(BODY_SIZE),
                                 );
+                                if self.index_is_partial {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("Warning: partial index")
+                                            .color(ui.visuals().warn_fg_color)
+                                            .strong(),
+                                    );
+                                }
                             });
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1502,6 +1604,7 @@ impl eframe::App for FileIndexerApp {
 
                             });
                         });
+                        self.show_scan_progress(ui);
                     });
             });
 
@@ -2214,6 +2317,14 @@ impl eframe::App for FileIndexerApp {
                             .clicked()
                         {
                             self.start_scan();
+                        }
+                        self.show_scan_progress(ui);
+                        if self.index_is_partial {
+                            ui.add_space(8.0);
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "Warning: this index is partial. Rebuild the index to include all selected files.",
+                            );
                         }
                     });
                 });

@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -68,6 +69,7 @@ pub struct IndexStore {
 #[cfg(test)]
 mod clear_index_tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn clearing_index_keeps_saved_settings() {
@@ -109,6 +111,56 @@ mod clear_index_tests {
         drop(store);
         std::fs::remove_dir_all(test_dir).unwrap();
     }
+
+    #[test]
+    fn cancelled_rebuild_marks_partial_index_until_full_rebuild() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "file_indexer_partial_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = IndexStore::new(test_dir.join("index.sqlite3")).unwrap();
+        let root = "C:".to_string();
+        let record = FileRecord {
+            root: root.clone(),
+            full_path: "C:/example.txt".to_string(),
+            filename: "example.txt".to_string(),
+            normalized_filename: "example.txt".to_string(),
+            normalized_full_path: "c:/example.txt".to_string(),
+            extension: "txt".to_string(),
+            modified_unix_secs: 1,
+            size_bytes: 1,
+        };
+        let cancel = AtomicBool::new(true);
+        let (_, partial) = store
+            .replace_all(&[root.clone()], &[record.clone()], Some(&cancel), false, |_| {})
+            .unwrap();
+        assert!(partial);
+        assert!(store.index_is_partial().unwrap());
+        assert_eq!(store.total_files().unwrap(), 0);
+
+        let (saved, partial) = store
+            .replace_all(&[root.clone()], &[record.clone()], None, true, |_| {})
+            .unwrap();
+        assert_eq!(saved, 1);
+        assert!(partial);
+        assert!(store.index_is_partial().unwrap());
+        assert_eq!(store.total_files().unwrap(), 1);
+
+        cancel.store(false, Ordering::Relaxed);
+        let (saved, partial) = store
+            .replace_all(&[root], &[record], Some(&cancel), false, |_| {})
+            .unwrap();
+        assert_eq!(saved, 1);
+        assert!(!partial);
+        assert!(!store.index_is_partial().unwrap());
+        assert_eq!(store.total_files().unwrap(), 1);
+        drop(store);
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
 }
 
 impl IndexStore {
@@ -124,12 +176,28 @@ impl IndexStore {
         tx.execute("DELETE FROM file_trigrams", [])?;
         tx.execute("DELETE FROM files", [])?;
         tx.execute("DELETE FROM roots", [])?;
+        tx.execute("DELETE FROM app_settings WHERE key = 'index_partial'", [])?;
         tx.commit()?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
         Ok(())
     }
 
-    pub fn replace_all(&self, roots: &[String], records: &[FileRecord]) -> Result<()> {
+    pub fn index_is_partial(&self) -> Result<bool> {
+        let conn = self.open()?;
+        Ok(load_optional_setting_string(&conn, "index_partial")?.as_deref() == Some("1"))
+    }
+
+    pub fn replace_all<F>(
+        &self,
+        roots: &[String],
+        records: &[FileRecord],
+        cancel: Option<&AtomicBool>,
+        already_partial: bool,
+        mut progress: F,
+    ) -> Result<(usize, bool)>
+    where
+        F: FnMut(usize),
+    {
         let mut conn = self.open()?;
         let tx = conn.transaction()?;
 
@@ -146,6 +214,8 @@ impl IndexStore {
             }
         }
 
+        let mut saved_files = 0;
+        progress(saved_files);
         {
             let mut file_stmt = tx.prepare(
                 "INSERT INTO files (
@@ -164,6 +234,9 @@ impl IndexStore {
                 tx.prepare("INSERT INTO file_trigrams (trigram, file_id) VALUES (?1, ?2)")?;
 
             for record in records {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    break;
+                }
                 file_stmt.execute(params![
                     record.root,
                     record.full_path,
@@ -179,13 +252,22 @@ impl IndexStore {
                 for trigram in unique_trigrams(&record.normalized_filename) {
                     trigram_stmt.execute(params![trigram, file_id])?;
                 }
+                saved_files += 1;
+                if saved_files % 1_000 == 0 {
+                    progress(saved_files);
+                }
             }
         }
-
+        progress(saved_files);
+        let partial = already_partial || saved_files < records.len();
+        tx.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('index_partial', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [if partial { "1" } else { "0" }],
+        )?;
         tx.commit()?;
         // Repeated full rebuilds would otherwise leave the DB and WAL files bloated on disk.
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
-        Ok(())
+        Ok((saved_files, partial))
     }
 
     pub fn search(
