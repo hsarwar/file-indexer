@@ -2599,8 +2599,8 @@ impl SearchTab {
             results: Vec::new(),
             page: 0,
             total_matches: 0,
-            sort_field: SortField::Name,
-            sort_direction: SortDirection::Asc,
+            sort_field: SortField::Size,
+            sort_direction: SortDirection::Desc,
         }
     }
 
