@@ -8,14 +8,18 @@ use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     env, ffi::c_void, fs,
     hash::{Hash, Hasher},
-    io::Cursor,
+    io::{Cursor, Read},
     mem::size_of,
     os::windows::process::CommandExt,
     os::windows::ffi::OsStrExt,
-    process::Command,
-    sync::mpsc::{self, Receiver, Sender},
+    process::{self, Command},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
-    time::Instant,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use anyhow::Result;
@@ -24,7 +28,7 @@ use config::{
     AppConfig, FavoriteSearch, SortDirection, SortField, available_roots, config_path,
     database_path, default_indexed_extensions,
 };
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, RichText, Vec2};
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader};
 use index::{
     FfmpegPreviewSettings, IndexStore, PreviewExtensionSettings, RootScanInfo, SearchResult,
@@ -62,6 +66,7 @@ const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
 const DEFAULT_FFMPEG_PREVIEW_FRAME_COUNT: usize = 15;
 const DEFAULT_FFMPEG_PREVIEW_INTERVAL_SECONDS: u32 = 120;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+static NEXT_PREVIEW_JOB_ID: AtomicU64 = AtomicU64::new(0);
 const PKEY_MEDIA_DURATION: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x64440490_4c8b_11d1_8b70_080036b11a03),
     pid: 3,
@@ -363,6 +368,8 @@ struct SelectedPreviewState {
     error: Option<String>,
     loading: bool,
     receiver: Option<Receiver<PreviewLoadResult>>,
+    cancel: Option<Arc<AtomicBool>>,
+    workers: Vec<thread::JoinHandle<()>>,
 }
 
 struct CardPreviewLoadResult {
@@ -542,6 +549,10 @@ impl FileIndexerApp {
             return;
         }
 
+        if let Some(cancel) = self.selected_preview.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.reap_selected_preview_workers();
         self.selected_preview.selected_path = Some(result.full_path.clone());
         self.selected_preview.selected_extension = result.extension.to_lowercase();
         self.selected_preview.rendered_path = None;
@@ -557,7 +568,9 @@ impl FileIndexerApp {
         let preview_image_extensions = self.preview_image_extensions.clone();
         let preview_video_extensions = self.preview_video_extensions.clone();
         let repaint_ctx = ctx.clone();
-        thread::spawn(move || {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.selected_preview.cancel = Some(cancel.clone());
+        let worker = thread::spawn(move || {
             let preview_started_at = Instant::now();
             log_preview_timing(&path, "preview worker start", preview_started_at.elapsed());
             let message = match load_selected_preview_bytes(
@@ -566,6 +579,7 @@ impl FileIndexerApp {
                 &preview_image_extensions,
                 &preview_video_extensions,
                 ffmpeg_preview_settings,
+                &cancel,
             ) {
                 Ok(frames) => PreviewLoadResult {
                     path: path.clone(),
@@ -579,9 +593,24 @@ impl FileIndexerApp {
                 },
             };
             log_preview_timing(&path, "preview worker complete", preview_started_at.elapsed());
-            let _ = sender.send(message);
-            repaint_ctx.request_repaint();
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = sender.send(message);
+                repaint_ctx.request_repaint();
+            }
         });
+        self.selected_preview.workers.push(worker);
+    }
+
+    fn reap_selected_preview_workers(&mut self) {
+        let mut running = Vec::new();
+        for worker in self.selected_preview.workers.drain(..) {
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                running.push(worker);
+            }
+        }
+        self.selected_preview.workers = running;
     }
 
     fn rerender_selected_preview(&mut self, ctx: &egui::Context) {
@@ -1272,6 +1301,7 @@ impl FileIndexerApp {
 
 impl eframe::App for FileIndexerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.reap_selected_preview_workers();
         if self.startup_maximize_delay_frames > 0 {
             self.startup_maximize_delay_frames -= 1;
             if self.startup_maximize_delay_frames == 0 {
@@ -1285,12 +1315,12 @@ impl eframe::App for FileIndexerApp {
         egui::TopBottomPanel::top("top_panel")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(18, 24, 30))
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::same(0)),
             )
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(18, 24, 30))
+                    .fill(ui.visuals().panel_fill)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1298,8 +1328,7 @@ impl eframe::App for FileIndexerApp {
                                 ui.label(
                                     RichText::new("File Indexer")
                                         .size(H1_SIZE)
-                                        .strong()
-                                        .color(Color32::from_rgb(242, 245, 247)),
+                                        .strong(),
                                 );
                                 ui.add_space(14.0);
                                 ui.label(
@@ -1308,28 +1337,25 @@ impl eframe::App for FileIndexerApp {
                                         format_number(self.total_files),
                                         self.last_scan_label
                                     ))
-                                    .size(BODY_SIZE)
-                                    .color(Color32::from_rgb(220, 229, 236)),
+                                    .size(BODY_SIZE),
                                 );
                             });
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(24, 32, 40))
+                                    .fill(ui.visuals().faint_bg_color)
                                     .corner_radius(CornerRadius::same(10))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(50, 64, 76)))
+                                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                                     .inner_margin(egui::Margin::same(10))
                                     .show(ui, |ui| {
                                         ui.set_max_width(420.0);
                                         ui.label(
                                             RichText::new("SQLite DB")
-                                                .strong()
-                                                .color(Color32::from_rgb(220, 232, 241)),
+                                                .strong(),
                                         );
                                         ui.small(
                                             RichText::new(self.db_path_label.as_str())
-                                                .size(SMALL_SIZE)
-                                                .color(Color32::from_rgb(176, 192, 203)),
+                                                .size(SMALL_SIZE),
                                         );
                                     });
 
@@ -1339,12 +1365,9 @@ impl eframe::App for FileIndexerApp {
                                         egui::Button::new(
                                             RichText::new("Options")
                                                 .size(BODY_SIZE)
-                                                .strong()
-                                                .color(Color32::from_rgb(242, 245, 247)),
+                                                .strong(),
                                         )
-                                        .min_size(egui::vec2(104.0, 34.0))
-                                        .fill(Color32::from_rgb(44, 98, 86))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(82, 144, 129))),
+                                        .min_size(egui::vec2(104.0, 34.0)),
                                     )
                                     .clicked()
                                 {
@@ -1357,17 +1380,17 @@ impl eframe::App for FileIndexerApp {
                                         egui::Button::new(
                                             RichText::new("Drives")
                                                 .size(BODY_SIZE)
-                                                .strong()
-                                                .color(Color32::from_rgb(242, 245, 247)),
+                                                .strong(),
                                         )
-                                        .min_size(egui::vec2(104.0, 34.0))
-                                        .fill(Color32::from_rgb(57, 83, 106))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(92, 115, 136))),
+                                        .min_size(egui::vec2(104.0, 34.0)),
                                     )
                                     .clicked()
                                 {
                                     self.drives_popup_open = true;
                                 }
+
+                                ui.add_space(10.0);
+                                egui::widgets::global_theme_preference_buttons(ui);
 
                             });
                         });
@@ -1383,15 +1406,14 @@ impl eframe::App for FileIndexerApp {
             .exact_width(395.0)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(31, 37, 44))
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new("Preview")
                         .size(H2_SIZE)
-                        .strong()
-                        .color(Color32::from_rgb(242, 245, 247)),
+                        .strong(),
                 );
                 ui.add_space(6.0);
 
@@ -1403,28 +1425,25 @@ impl eframe::App for FileIndexerApp {
                             ui.spinner();
                             ui.label(
                                 RichText::new("Generating preview...")
-                                    .size(BODY_SIZE)
-                                    .color(Color32::from_rgb(196, 207, 216)),
+                                    .size(BODY_SIZE),
                             );
                         });
                     } else if let Some(error) = self.selected_preview.error.as_deref() {
                         ui.label(
                             RichText::new(error)
                                 .size(BODY_SIZE)
-                                .color(Color32::from_rgb(214, 160, 160)),
+                                .color(ui.visuals().error_fg_color),
                         );
                         ui.small(
                             RichText::new(
                                 "Video previews here always use bundled tools from tools/ffmpeg next to the app, or fall back to PATH. Image previews use local decoding.",
                             )
-                            .size(SMALL_SIZE)
-                            .color(Color32::from_rgb(176, 192, 203)),
+                            .size(SMALL_SIZE),
                         );
                     } else if self.selected_preview.textures.is_empty() {
                         ui.label(
                             RichText::new("Select an image or video result to render a preview")
-                                .size(BODY_SIZE)
-                                .color(Color32::from_rgb(196, 207, 216)),
+                                .size(BODY_SIZE),
                         );
                     } else {
                         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1450,8 +1469,7 @@ impl eframe::App for FileIndexerApp {
                         RichText::new(
                             "Click a result card to preview supported image and video files here.",
                         )
-                        .size(BODY_SIZE)
-                        .color(Color32::from_rgb(196, 207, 216)),
+                        .size(BODY_SIZE),
                     );
                 }
             });
@@ -1459,27 +1477,24 @@ impl eframe::App for FileIndexerApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(37, 43, 50))
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
 
                 ui.horizontal(|ui| {
-                    let action_button = |label: &str, fill: Color32| {
+                    let action_button = |label: &str| {
                         egui::Button::new(
                             RichText::new(label)
                                 .size(BODY_SIZE)
-                                .strong()
-                                .color(Color32::from_rgb(242, 245, 247)),
+                                .strong(),
                         )
                         .min_size(egui::vec2(112.0, 32.0))
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(92, 115, 136)))
                     };
 
                     if ui
-                        .add(action_button("New Tab", Color32::from_rgb(57, 83, 106)))
+                        .add(action_button("New Tab"))
                         .clicked()
                     {
                         self.add_tab();
@@ -1490,17 +1505,12 @@ impl eframe::App for FileIndexerApp {
                     } else {
                         "Star"
                     };
-                    let star_fill = if self.active_tab_is_favorite() {
-                        Color32::from_rgb(173, 109, 28)
-                    } else {
-                        Color32::from_rgb(38, 122, 184)
-                    };
-                    if ui.add(action_button(star_label, star_fill)).clicked() {
+                    if ui.add(action_button(star_label)).clicked() {
                         self.toggle_star_active_tab();
                     }
 
                     if ui
-                        .add(action_button("Favorites", Color32::from_rgb(47, 138, 92)))
+                        .add(action_button("Favorites"))
                         .clicked()
                     {
                         self.favorites_popup_open = true;
@@ -1510,7 +1520,7 @@ impl eframe::App for FileIndexerApp {
                     if ui
                         .add_enabled(
                             export_enabled,
-                            action_button("Export M3U", Color32::from_rgb(26, 143, 128)),
+                            action_button("Export M3U"),
                         )
                         .clicked()
                     {
@@ -1532,14 +1542,14 @@ impl eframe::App for FileIndexerApp {
                                 let selected = self.active_tab == index;
                                 let tab_title = self.tabs[index].title.clone();
                                 let tab_fill = if selected {
-                                    Color32::from_rgb(57, 83, 106)
+                                    ui.visuals().selection.bg_fill
                                 } else {
-                                    Color32::from_rgb(28, 38, 49)
+                                    ui.visuals().widgets.inactive.bg_fill
                                 };
                                 let tab_stroke = if selected {
-                                    Stroke::new(1.0, Color32::from_rgb(132, 168, 198))
+                                    ui.visuals().selection.stroke
                                 } else {
-                                    Stroke::new(1.0, Color32::from_rgb(50, 70, 84))
+                                    ui.visuals().widgets.inactive.bg_stroke
                                 };
 
                                 egui::Frame::new()
@@ -1552,8 +1562,7 @@ impl eframe::App for FileIndexerApp {
                                             let tab_button = egui::Button::new(
                                                 RichText::new(tab_title)
                                                     .size(BODY_SIZE)
-                                                    .strong()
-                                                    .color(Color32::from_rgb(236, 241, 244)),
+                                                    .strong(),
                                             )
                                             .frame(false)
                                             .min_size(egui::vec2(104.0, 24.0));
@@ -1565,8 +1574,7 @@ impl eframe::App for FileIndexerApp {
                                                     .link(
                                                         RichText::new("x")
                                                             .size(BODY_SIZE - 2.0)
-                                                            .strong()
-                                                            .color(Color32::from_rgb(224, 96, 96)),
+                                                            .strong(),
                                                     )
                                                     .clicked()
                                             {
@@ -1588,29 +1596,12 @@ impl eframe::App for FileIndexerApp {
                 let mut search_changed = false;
 
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(20, 28, 36))
+                    .fill(ui.visuals().faint_bg_color)
                     .corner_radius(CornerRadius::same(12))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(46, 62, 74)))
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.scope(|ui| {
-                            let visuals = ui.visuals_mut();
-                            visuals.override_text_color = Some(Color32::from_rgb(236, 241, 244));
-                            visuals.widgets.inactive.weak_bg_fill =
-                                Color32::from_rgb(27, 39, 49);
-                            visuals.widgets.inactive.bg_fill = Color32::from_rgb(27, 39, 49);
-                            visuals.widgets.inactive.fg_stroke =
-                                Stroke::new(1.4, Color32::from_rgb(236, 241, 244));
-                            visuals.widgets.hovered.weak_bg_fill =
-                                Color32::from_rgb(40, 52, 64);
-                            visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 52, 64);
-                            visuals.widgets.hovered.fg_stroke =
-                                Stroke::new(1.4, Color32::from_rgb(248, 250, 252));
-                            visuals.widgets.active.fg_stroke =
-                                Stroke::new(1.4, Color32::from_rgb(250, 251, 252));
-                            visuals.widgets.open.fg_stroke =
-                                Stroke::new(1.4, Color32::from_rgb(248, 250, 252));
-
                             let sort_block_width = 324.0;
                             let block_spacing = 16.0;
                             let item_spacing = ui.spacing().item_spacing.x;
@@ -1655,8 +1646,7 @@ impl eframe::App for FileIndexerApp {
                                 |ui| {
                                     ui.label(
                                         RichText::new("Search")
-                                            .strong()
-                                            .color(Color32::from_rgb(236, 241, 244)),
+                                            .strong(),
                                     );
                                 },
                             );
@@ -1699,8 +1689,7 @@ impl eframe::App for FileIndexerApp {
                                 |ui| {
                                     ui.label(
                                         RichText::new("Sort")
-                                            .strong()
-                                            .color(Color32::from_rgb(236, 241, 244)),
+                                            .strong(),
                                     );
                                 },
                             );
@@ -1711,8 +1700,7 @@ impl eframe::App for FileIndexerApp {
                                     egui::ComboBox::from_id_salt("sort_field")
                                         .width(132.0)
                                         .selected_text(
-                                            RichText::new(sort_field_label(&sort_field))
-                                                .color(Color32::from_rgb(236, 241, 244)),
+                                            sort_field_label(&sort_field),
                                         )
                                         .show_ui(ui, |ui| {
                                             ui.selectable_value(
@@ -1740,8 +1728,7 @@ impl eframe::App for FileIndexerApp {
                                     egui::ComboBox::from_id_salt("sort_direction")
                                         .width(124.0)
                                         .selected_text(
-                                            RichText::new(sort_direction_label(&sort_direction))
-                                                .color(Color32::from_rgb(236, 241, 244)),
+                                            sort_direction_label(&sort_direction),
                                         )
                                         .show_ui(ui, |ui| {
                                             ui.selectable_value(
@@ -1793,8 +1780,7 @@ impl eframe::App for FileIndexerApp {
                     ui.label(
                         RichText::new("Results")
                             .strong()
-                            .size(H2_SIZE)
-                            .color(Color32::from_rgb(242, 245, 247)),
+                            .size(H2_SIZE),
                     );
 
                     if !self.active_tab().query.trim().is_empty() {
@@ -1803,42 +1789,24 @@ impl eframe::App for FileIndexerApp {
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 let next_enabled = self.active_tab().page + 1 < total_pages;
-                                let next_button = egui::Button::new(
-                                    RichText::new("Next").color(Color32::from_rgb(220, 229, 236)),
-                                )
-                                .fill(if next_enabled {
-                                    Color32::from_rgb(27, 39, 49)
-                                } else {
-                                    Color32::from_rgb(46, 54, 62)
-                                })
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(70, 88, 102)));
+                                let next_button = egui::Button::new("Next");
                                 if ui.add_enabled(next_enabled, next_button).clicked() {
                                     self.set_active_page(self.active_tab().page + 1);
                                 }
 
                                 ui.label(
-                                    RichText::new(format!("{} total matches", total_matches))
-                                        .color(Color32::from_rgb(220, 229, 236)),
+                                    format!("{} total matches", total_matches),
                                 );
                                 ui.label(
-                                    RichText::new(format!(
+                                    format!(
                                         "Page {} of {}",
                                         self.active_tab().page + 1,
                                         total_pages.max(1)
-                                    ))
-                                    .color(Color32::from_rgb(220, 229, 236)),
+                                    ),
                                 );
 
                                 let previous_enabled = self.active_tab().page > 0;
-                                let previous_button = egui::Button::new(
-                                    RichText::new("Previous").color(Color32::from_rgb(220, 229, 236)),
-                                )
-                                .fill(if previous_enabled {
-                                    Color32::from_rgb(27, 39, 49)
-                                } else {
-                                    Color32::from_rgb(46, 54, 62)
-                                })
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(70, 88, 102)));
+                                let previous_button = egui::Button::new("Previous");
                                 if ui.add_enabled(previous_enabled, previous_button).clicked() {
                                     self.set_active_page(self.active_tab().page.saturating_sub(1));
                                 }
@@ -1869,14 +1837,14 @@ impl eframe::App for FileIndexerApp {
                             .and_then(|entry| entry.duration_seconds)
                             .map(format_duration_seconds);
                         let card_fill = if preview_selected {
-                            Color32::from_rgb(29, 41, 52)
+                            ui.visuals().selection.bg_fill
                         } else {
-                            Color32::from_rgb(22, 31, 40)
+                            ui.visuals().faint_bg_color
                         };
                         let card_stroke = if preview_selected {
-                            Stroke::new(1.0, Color32::from_rgb(120, 184, 228))
+                            ui.visuals().selection.stroke
                         } else {
-                            Stroke::new(1.0, Color32::from_rgb(46, 62, 74))
+                            ui.visuals().widgets.noninteractive.bg_stroke
                         };
                         let card = ui.scope_builder(
                             egui::UiBuilder::new().sense(egui::Sense::click()),
@@ -1914,8 +1882,7 @@ impl eframe::App for FileIndexerApp {
                                                     .link(
                                                         RichText::new(&result.filename)
                                                             .size(H3_SIZE)
-                                                            .strong()
-                                                            .color(ui.visuals().hyperlink_color),
+                                                            .strong(),
                                                     )
                                                     .clicked()
                                                 {
@@ -1923,8 +1890,7 @@ impl eframe::App for FileIndexerApp {
                                                 }
                                                 ui.small(
                                                     RichText::new(result.full_path.as_str())
-                                                        .size(SMALL_SIZE)
-                                                        .color(Color32::from_rgb(198, 208, 216)),
+                                                        .size(SMALL_SIZE),
                                                 );
                                                 ui.small(
                                                     RichText::new(format!(
@@ -1937,8 +1903,7 @@ impl eframe::App for FileIndexerApp {
                                                             .map(|value| format!(" | {value}"))
                                                             .unwrap_or_default()
                                                     ))
-                                                    .size(SMALL_SIZE)
-                                                    .color(Color32::from_rgb(206, 186, 142)),
+                                                    .size(SMALL_SIZE),
                                                 );
                                                 ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
@@ -1990,39 +1955,22 @@ impl eframe::App for FileIndexerApp {
                 .default_width(460.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(24, 32, 40))
+                        .fill(ctx.style().visuals.window_fill)
                         .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(50, 64, 76)))
+                        .stroke(ctx.style().visuals.window_stroke)
                         .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ctx, |ui| {
                     ui.scope(|ui| {
-                        let visuals = ui.visuals_mut();
-                        visuals.override_text_color = Some(Color32::from_rgb(236, 241, 244));
-                        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(31, 40, 48);
-                        visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 40, 48);
-                        visuals.widgets.inactive.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(70, 88, 102));
-                        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 54, 66);
-                        visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 54, 66);
-                        visuals.widgets.hovered.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(106, 128, 148));
-                        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(57, 83, 106);
-                        visuals.widgets.active.bg_fill = Color32::from_rgb(57, 83, 106);
-                        visuals.widgets.active.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(132, 168, 198));
-
                         ui.label(
                             RichText::new("Drives")
                                 .strong()
-                                .size(H2_SIZE)
-                                .color(Color32::from_rgb(242, 245, 247)),
+                                .size(H2_SIZE),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("Choose which drives are indexed, then rebuild when needed.")
-                                .size(BODY_SIZE)
-                                .color(Color32::from_rgb(220, 229, 236)),
+                                .size(BODY_SIZE),
                         );
                         ui.add_space(8.0);
 
@@ -2031,8 +1979,7 @@ impl eframe::App for FileIndexerApp {
                         if ui
                             .checkbox(
                                 &mut self.index_all_extensions,
-                                RichText::new("All extensions")
-                                    .color(Color32::from_rgb(232, 239, 244)),
+                                "All extensions",
                             )
                             .changed()
                         {
@@ -2045,8 +1992,7 @@ impl eframe::App for FileIndexerApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("Extensions")
-                                        .size(SMALL_SIZE)
-                                        .color(Color32::from_rgb(176, 192, 203)),
+                                        .size(SMALL_SIZE),
                                 );
                                 extensions_response = Some(ui.add_enabled(
                                     !self.index_all_extensions,
@@ -2057,8 +2003,7 @@ impl eframe::App for FileIndexerApp {
 
                                 ui.label(
                                     RichText::new("Min size (bytes)")
-                                        .size(SMALL_SIZE)
-                                        .color(Color32::from_rgb(176, 192, 203)),
+                                        .size(SMALL_SIZE),
                                 );
                                 min_size_response = Some(ui.add_sized(
                                     [140.0, 24.0],
@@ -2086,8 +2031,7 @@ impl eframe::App for FileIndexerApp {
 
                         ui.small(
                             RichText::new("Space-separated multimedia extensions. Turn on 'All extensions' to index everything.")
-                                .size(SMALL_SIZE - 1.0)
-                                .color(Color32::from_rgb(150, 170, 184)),
+                                .size(SMALL_SIZE - 1.0),
                         );
                         ui.add_space(8.0);
 
@@ -2101,9 +2045,9 @@ impl eframe::App for FileIndexerApp {
                                     let file_count_label = file_count_label_for_root(root_info);
 
                                     egui::Frame::new()
-                                        .fill(Color32::from_rgb(23, 31, 39))
+                                        .fill(ui.visuals().faint_bg_color)
                                         .corner_radius(CornerRadius::same(10))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(46, 62, 74)))
+                                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                                         .inner_margin(egui::Margin::same(10))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
@@ -2111,8 +2055,7 @@ impl eframe::App for FileIndexerApp {
                                             if ui
                                                 .checkbox(
                                                     &mut selected,
-                                                    RichText::new(root.as_str())
-                                                        .color(Color32::from_rgb(232, 239, 244)),
+                                                    root.as_str(),
                                                 )
                                                 .changed()
                                             {
@@ -2131,13 +2074,11 @@ impl eframe::App for FileIndexerApp {
 
                                             ui.small(
                                                 RichText::new(scan_label.clone())
-                                                    .size(SMALL_SIZE)
-                                                    .color(Color32::from_rgb(190, 203, 213)),
+                                                    .size(SMALL_SIZE),
                                             );
                                             ui.small(
                                                 RichText::new(file_count_label.clone())
-                                                    .size(SMALL_SIZE)
-                                                    .color(Color32::from_rgb(190, 203, 213)),
+                                                    .size(SMALL_SIZE),
                                             );
                                         });
                                     ui.add_space(6.0);
@@ -2158,12 +2099,9 @@ impl eframe::App for FileIndexerApp {
                                 egui::Button::new(
                                     RichText::new(button_label)
                                         .size(BODY_SIZE)
-                                        .strong()
-                                        .color(Color32::from_rgb(242, 245, 247)),
+                                        .strong(),
                                 )
-                                .min_size(egui::vec2(140.0, 34.0))
-                                .fill(Color32::from_rgb(57, 83, 106))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(92, 115, 136))),
+                                .min_size(egui::vec2(140.0, 34.0)),
                             )
                             .clicked()
                         {
@@ -2183,39 +2121,22 @@ impl eframe::App for FileIndexerApp {
                 .default_width(520.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(24, 32, 40))
+                        .fill(ctx.style().visuals.window_fill)
                         .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(50, 64, 76)))
+                        .stroke(ctx.style().visuals.window_stroke)
                         .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ctx, |ui| {
                     ui.scope(|ui| {
-                        let visuals = ui.visuals_mut();
-                        visuals.override_text_color = Some(Color32::from_rgb(236, 241, 244));
-                        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(31, 40, 48);
-                        visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 40, 48);
-                        visuals.widgets.inactive.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(70, 88, 102));
-                        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 54, 66);
-                        visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 54, 66);
-                        visuals.widgets.hovered.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(106, 128, 148));
-                        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(57, 83, 106);
-                        visuals.widgets.active.bg_fill = Color32::from_rgb(57, 83, 106);
-                        visuals.widgets.active.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(132, 168, 198));
-
                         ui.label(
                             RichText::new("Options")
                                 .strong()
-                                .size(H2_SIZE)
-                                .color(Color32::from_rgb(242, 245, 247)),
+                                .size(H2_SIZE),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("FFmpeg preview extraction")
-                                .size(BODY_SIZE)
-                                .color(Color32::from_rgb(220, 229, 236)),
+                                .size(BODY_SIZE),
                         );
                         ui.add_space(10.0);
 
@@ -2229,8 +2150,7 @@ impl eframe::App for FileIndexerApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("Max images")
-                                        .size(SMALL_SIZE - 1.0)
-                                        .color(Color32::from_rgb(176, 192, 203)),
+                                        .size(SMALL_SIZE - 1.0),
                                 );
                                 thumbs_response = Some(ui.add_sized(
                                     [56.0, 20.0],
@@ -2242,8 +2162,7 @@ impl eframe::App for FileIndexerApp {
 
                                 ui.label(
                                     RichText::new("Seconds between images")
-                                        .size(SMALL_SIZE - 1.0)
-                                        .color(Color32::from_rgb(176, 192, 203)),
+                                        .size(SMALL_SIZE - 1.0),
                                 );
                                 interval_response = Some(ui.add_sized(
                                     [64.0, 20.0],
@@ -2255,8 +2174,7 @@ impl eframe::App for FileIndexerApp {
 
                                 ui.label(
                                     RichText::new("Image preview extensions")
-                                        .size(SMALL_SIZE - 1.0)
-                                        .color(Color32::from_rgb(176, 192, 203)),
+                                        .size(SMALL_SIZE - 1.0),
                                 );
                                 image_extensions_response = Some(ui.add_sized(
                                     [280.0, 20.0],
@@ -2269,8 +2187,7 @@ impl eframe::App for FileIndexerApp {
 
                                 ui.label(
                                     RichText::new("Video preview extensions")
-                                        .size(SMALL_SIZE - 1.0)
-                                        .color(Color32::from_rgb(176, 192, 203)),
+                                        .size(SMALL_SIZE - 1.0),
                                 );
                                 video_extensions_response = Some(ui.add_sized(
                                     [280.0, 20.0],
@@ -2336,53 +2253,22 @@ impl eframe::App for FileIndexerApp {
                 .default_width(420.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(24, 32, 40))
+                        .fill(ctx.style().visuals.window_fill)
                         .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(50, 64, 76)))
+                        .stroke(ctx.style().visuals.window_stroke)
                         .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ctx, |ui| {
                     ui.scope(|ui| {
-                        let visuals = ui.visuals_mut();
-                        visuals.override_text_color = Some(Color32::from_rgb(236, 241, 244));
-                        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(31, 40, 48);
-                        visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 40, 48);
-                        visuals.widgets.inactive.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(70, 88, 102));
-                        visuals.widgets.inactive.fg_stroke =
-                            Stroke::new(1.4, Color32::from_rgb(236, 241, 244));
-                        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 54, 66);
-                        visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 54, 66);
-                        visuals.widgets.hovered.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(106, 128, 148));
-                        visuals.widgets.hovered.fg_stroke =
-                            Stroke::new(1.4, Color32::from_rgb(248, 250, 252));
-                        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(57, 83, 106);
-                        visuals.widgets.active.bg_fill = Color32::from_rgb(57, 83, 106);
-                        visuals.widgets.active.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(132, 168, 198));
-                        visuals.widgets.active.fg_stroke =
-                            Stroke::new(1.4, Color32::from_rgb(250, 251, 252));
-                        visuals.widgets.open.weak_bg_fill = Color32::from_rgb(42, 54, 66);
-                        visuals.widgets.open.bg_fill = Color32::from_rgb(42, 54, 66);
-                        visuals.widgets.open.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(106, 128, 148));
-                        visuals.widgets.open.fg_stroke =
-                            Stroke::new(1.4, Color32::from_rgb(248, 250, 252));
-                        visuals.extreme_bg_color = Color32::from_rgb(20, 27, 34);
-                        visuals.faint_bg_color = Color32::from_rgb(31, 40, 48);
-
                         ui.label(
                             RichText::new("Favorite Searches")
                                 .strong()
-                                .size(H2_SIZE)
-                                .color(Color32::from_rgb(242, 245, 247)),
+                                .size(H2_SIZE),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("Filter favorites by name:")
-                                .size(BODY_SIZE)
-                                .color(Color32::from_rgb(220, 229, 236)),
+                                .size(BODY_SIZE),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.favorites_filter)
@@ -2393,8 +2279,7 @@ impl eframe::App for FileIndexerApp {
                         if filtered_favorites.is_empty() {
                             ui.label(
                                 RichText::new("No favorites match the current filter")
-                                    .size(BODY_SIZE)
-                                    .color(Color32::from_rgb(196, 207, 216)),
+                                    .size(BODY_SIZE),
                             );
                         } else {
                             egui::ScrollArea::vertical()
@@ -2407,33 +2292,10 @@ impl eframe::App for FileIndexerApp {
                                             sort_field_label(&favorite.sort_field),
                                             sort_direction_label(&favorite.sort_direction)
                                         );
-                                        let (rect, response) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 34.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let fill = if response.hovered() {
-                                            Color32::from_rgb(42, 54, 66)
-                                        } else {
-                                            Color32::from_rgb(31, 40, 48)
-                                        };
-                                        ui.painter().rect(
-                                            rect,
-                                            CornerRadius::same(6),
-                                            fill,
-                                            Stroke::new(1.0, Color32::from_rgb(70, 88, 102)),
-                                            egui::StrokeKind::Outside,
-                                        );
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            label,
-                                            egui::FontId::new(
-                                                BODY_SIZE,
-                                                egui::FontFamily::Proportional,
-                                            ),
-                                            Color32::from_rgb(236, 241, 244),
-                                        );
-                                        if response.clicked() {
+                                        if ui.add_sized(
+                                            [ui.available_width(), 34.0],
+                                            egui::Button::new(RichText::new(label).size(BODY_SIZE)),
+                                        ).clicked() {
                                             favorite_to_open = Some(favorite.clone());
                                         }
                                     }
@@ -2450,6 +2312,12 @@ impl eframe::App for FileIndexerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(cancel) = self.selected_preview.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        for worker in self.selected_preview.workers.drain(..) {
+            let _ = worker.join();
+        }
         cleanup_preview_temp_root();
     }
 }
@@ -2633,14 +2501,16 @@ fn load_selected_preview_bytes(
     image_extensions: &std::collections::HashSet<String>,
     video_extensions: &std::collections::HashSet<String>,
     ffmpeg_preview_settings: FfmpegPreviewSettings,
+    cancel: &AtomicBool,
 ) -> Result<Vec<PreviewFrameBytes>> {
+    ensure_preview_active(cancel)?;
     if image_extensions.contains(extension) {
         let image = render_image_preview(path, extension)?;
         return Ok(vec![PreviewFrameBytes { bytes: image }]);
     }
 
     if video_extensions.contains(extension) {
-        let frames = render_video_previews(path, ffmpeg_preview_settings)?;
+        let frames = render_video_previews(path, ffmpeg_preview_settings, cancel)?;
         return Ok(frames);
     }
 
@@ -2670,9 +2540,9 @@ fn draw_card_preview(
     preview_supported: bool,
 ) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(18, 26, 34))
+        .fill(ui.visuals().extreme_bg_color)
         .corner_radius(CornerRadius::same(10))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(46, 62, 74)))
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
         .inner_margin(egui::Margin::same(0))
         .show(ui, |ui| {
             ui.set_min_size(egui::vec2(CARD_PREVIEW_WIDTH, CARD_PREVIEW_HEIGHT));
@@ -2681,8 +2551,7 @@ fn draw_card_preview(
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         RichText::new("No preview")
-                            .size(SMALL_SIZE)
-                            .color(Color32::from_rgb(160, 176, 188)),
+                            .size(SMALL_SIZE),
                     );
                 });
                 return;
@@ -2704,7 +2573,7 @@ fn draw_card_preview(
                     ui.label(
                         RichText::new("Preview unavailable")
                             .size(SMALL_SIZE)
-                            .color(Color32::from_rgb(194, 150, 150)),
+                            .color(ui.visuals().error_fg_color),
                     );
                 });
             } else if let Some(texture) = &preview.texture {
@@ -2767,26 +2636,49 @@ fn render_image_preview_pixels(path: &str, extension: &str) -> Result<CardPrevie
 fn render_video_previews(
     path: &str,
     ffmpeg_preview_settings: FfmpegPreviewSettings,
+    cancel: &AtomicBool,
 ) -> Result<Vec<PreviewFrameBytes>> {
+    ensure_preview_active(cancel)?;
     let ffmpeg_path = find_media_tool("ffmpeg")?;
-    let output_dir = preview_temp_dir(path, "video", Some(ffmpeg_preview_settings));
-    let mut frame_paths = discover_ffmpeg_frame_paths(&output_dir);
+    let seek_times = ffmpeg_preview_seek_times(path, ffmpeg_preview_settings);
+    let output_dir = preview_temp_dir(path, "video", Some(ffmpeg_preview_settings))?;
+    let mut frame_paths = validated_ffmpeg_frame_paths(&output_dir, seek_times.len());
 
-    if frame_paths.is_empty() {
-        if output_dir.exists() {
-            let _ = fs::remove_dir_all(&output_dir);
-        }
-        fs::create_dir_all(&output_dir)?;
-        run_ffmpeg_preview_frames(&ffmpeg_path, path, &output_dir, ffmpeg_preview_settings)?;
-        frame_paths = discover_ffmpeg_frame_paths(&output_dir);
+    if frame_paths.is_none() {
+        let job_id = NEXT_PREVIEW_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        let partial_dir = output_dir.with_extension(format!("partial_{}_{}", process::id(), job_id));
+        fs::create_dir_all(&partial_dir)?;
+        let extraction = (|| -> Result<()> {
+            run_ffmpeg_preview_frames(&ffmpeg_path, path, &partial_dir, &seek_times, cancel)?;
+            ensure_preview_active(cancel)?;
+            let generated = discover_ffmpeg_frame_paths(&partial_dir);
+            validate_ffmpeg_frames(&generated, seek_times.len())?;
+            fs::write(partial_dir.join("complete"), seek_times.len().to_string())?;
+            ensure_preview_active(cancel)?;
+            if validated_ffmpeg_frame_paths(&output_dir, seek_times.len()).is_none() {
+                if output_dir.exists() {
+                    fs::remove_dir_all(&output_dir)?;
+                }
+                fs::rename(&partial_dir, &output_dir)?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&partial_dir);
+        extraction?;
+        frame_paths = validated_ffmpeg_frame_paths(&output_dir, seek_times.len());
     }
 
+    ensure_preview_active(cancel)?;
+    let frame_paths = frame_paths.ok_or_else(|| anyhow::anyhow!("preview cache is incomplete for {path}"))?;
     let read_started_at = Instant::now();
     log_preview_timing(path, "ffmpeg frame read start", read_started_at.elapsed());
     let frames = frame_paths
         .into_iter()
-        .map(|frame_path| fs::read(frame_path).map(|bytes| PreviewFrameBytes { bytes }))
-        .collect::<std::io::Result<Vec<_>>>()?;
+        .map(|frame_path| {
+            ensure_preview_active(cancel)?;
+            Ok(PreviewFrameBytes { bytes: fs::read(frame_path)? })
+        })
+        .collect::<Result<Vec<_>>>()?;
     log_preview_timing(path, "ffmpeg frame read complete", read_started_at.elapsed());
 
     if frames.is_empty() {
@@ -2800,20 +2692,65 @@ fn preview_temp_dir(
     path: &str,
     kind: &str,
     ffmpeg_preview_settings: Option<FfmpegPreviewSettings>,
-) -> std::path::PathBuf {
+) -> Result<std::path::PathBuf> {
     let mut hasher = DefaultHasher::new();
-    const PREVIEW_CACHE_VERSION: u32 = 2;
+    const PREVIEW_CACHE_VERSION: u32 = 3;
     PREVIEW_CACHE_VERSION.hash(&mut hasher);
     kind.hash(&mut hasher);
     path.hash(&mut hasher);
+    let metadata = fs::metadata(path)?;
+    metadata.len().hash(&mut hasher);
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_nanos())
+        .hash(&mut hasher);
     if let Some(settings) = ffmpeg_preview_settings {
         settings.thumbnail_count.hash(&mut hasher);
         settings.interval_seconds.hash(&mut hasher);
     }
     let hash = hasher.finish();
-    app_temp_root()
-        .join("file_indexer_previews")
-        .join(format!("{kind}_{hash}"))
+    Ok(preview_cache_root().join(format!("{kind}_{hash}")))
+}
+
+fn ensure_preview_active(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!("preview cancelled")
+    }
+    Ok(())
+}
+
+fn validated_ffmpeg_frame_paths(
+    output_dir: &std::path::Path,
+    expected_count: usize,
+) -> Option<Vec<std::path::PathBuf>> {
+    if fs::read_to_string(output_dir.join("complete")).ok()? != expected_count.to_string() {
+        return None;
+    }
+    let paths = discover_ffmpeg_frame_paths(output_dir);
+    validate_ffmpeg_frames(&paths, expected_count).ok()?;
+    Some(paths)
+}
+
+fn validate_ffmpeg_frames(paths: &[std::path::PathBuf], expected_count: usize) -> Result<()> {
+    if paths.len() != expected_count {
+        anyhow::bail!("expected {expected_count} preview frames, found {}", paths.len());
+    }
+    for (index, path) in paths.iter().enumerate() {
+        let expected_name = format!("frame_{:02}.bmp", index + 1);
+        if path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str())
+            || fs::metadata(path)?.len() < 54
+        {
+            anyhow::bail!("invalid preview frame: {}", path.display());
+        }
+        let mut header = [0_u8; 2];
+        fs::File::open(path)?.read_exact(&mut header)?;
+        if header != *b"BM" {
+            anyhow::bail!("invalid BMP preview frame: {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 fn discover_ffmpeg_frame_paths(output_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -2847,8 +2784,14 @@ fn app_temp_root() -> std::path::PathBuf {
         .join(".tmp")
 }
 
+fn preview_cache_root() -> std::path::PathBuf {
+    app_temp_root()
+        .join("file_indexer_previews")
+        .join(process::id().to_string())
+}
+
 fn cleanup_preview_temp_root() {
-    let _ = fs::remove_dir_all(app_temp_root().join("file_indexer_previews"));
+    let _ = fs::remove_dir_all(preview_cache_root());
 }
 
 fn log_preview_timing(path: &str, stage: &str, elapsed: std::time::Duration) {
@@ -2898,17 +2841,17 @@ fn run_ffmpeg_preview_frames(
     ffmpeg_path: &std::path::Path,
     path: &str,
     output_dir: &std::path::Path,
-    settings: FfmpegPreviewSettings,
+    seek_times: &[u32],
+    cancel: &AtomicBool,
 ) -> Result<()> {
     let ffmpeg_started_at = Instant::now();
     log_preview_timing(path, "ffmpeg extraction start", ffmpeg_started_at.elapsed());
-    let seek_times = ffmpeg_preview_seek_times(path, settings);
 
     let mut command = Command::new(ffmpeg_path);
     command.creation_flags(CREATE_NO_WINDOW);
     command.arg("-y").arg("-loglevel").arg("error");
 
-    for (index, seek_secs) in seek_times.into_iter().enumerate() {
+    for (index, seek_secs) in seek_times.iter().enumerate() {
         let output_path = output_dir.join(format!("frame_{:02}.bmp", index + 1));
         command
             .arg("-ss")
@@ -2925,16 +2868,36 @@ fn run_ffmpeg_preview_frames(
             .arg(output_path);
     }
 
-    let status = command.status();
-    log_preview_timing(path, "ffmpeg extraction complete", ffmpeg_started_at.elapsed());
-
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(_) => anyhow::bail!("ffmpeg failed to render preview for {path}"),
+    ensure_preview_active(cancel)?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             anyhow::bail!("ffmpeg was not found. Put ffmpeg.exe in tools/ffmpeg next to the app or on PATH")
         }
-        Err(err) => Err(err.into()),
+        Err(err) => return Err(err.into()),
+    };
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("preview cancelled");
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
+        }
+    };
+    log_preview_timing(path, "ffmpeg extraction complete", ffmpeg_started_at.elapsed());
+
+    if status.success() {
+        ensure_preview_active(cancel)
+    } else {
+        anyhow::bail!("ffmpeg failed to render preview for {path}")
     }
 }
 
@@ -3072,73 +3035,41 @@ fn hbitmap_to_card_preview_pixels(bitmap: HBITMAP) -> Result<CardPreviewPixels> 
 }
 
 fn configure_theme(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    style.spacing.button_padding = Vec2::new(12.0, 8.0);
-    style.spacing.menu_margin = egui::Margin::same(10);
-    style.spacing.indent = 18.0;
-    style.text_styles = [
-        (
-            egui::TextStyle::Heading,
-            egui::FontId::new(H1_SIZE, egui::FontFamily::Proportional),
-        ),
-        (
-            egui::TextStyle::Body,
-            egui::FontId::new(BODY_SIZE, egui::FontFamily::Proportional),
-        ),
-        (
-            egui::TextStyle::Button,
-            egui::FontId::new(BODY_SIZE, egui::FontFamily::Proportional),
-        ),
-        (
-            egui::TextStyle::Small,
-            egui::FontId::new(SMALL_SIZE, egui::FontFamily::Proportional),
-        ),
-        (
-            egui::TextStyle::Monospace,
-            egui::FontId::new(BODY_SIZE, egui::FontFamily::Monospace),
-        ),
-    ]
-    .into();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.override_text_color = Some(Color32::from_rgb(230, 236, 240));
-    style.visuals.hyperlink_color = Color32::from_rgb(130, 165, 197);
-    style.visuals.faint_bg_color = Color32::from_rgb(43, 49, 58);
-    style.visuals.extreme_bg_color = Color32::from_rgb(25, 31, 38);
-    style.visuals.panel_fill = Color32::from_rgb(37, 43, 50);
-    style.visuals.window_fill = Color32::from_rgb(34, 40, 48);
-    style.visuals.code_bg_color = Color32::from_rgb(31, 37, 45);
-    style.visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(20, 28, 36);
-    style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 28, 36);
-    style.visuals.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgb(43, 60, 72));
-    style.visuals.widgets.noninteractive.fg_stroke =
-        Stroke::new(1.2, Color32::from_rgb(190, 203, 213));
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(27, 39, 49);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(27, 39, 49);
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(56, 78, 92));
-    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.4, Color32::from_rgb(240, 243, 245));
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 52, 64);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 52, 64);
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(92, 115, 136));
-    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.4, Color32::from_rgb(247, 249, 250));
-    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(57, 83, 106);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(57, 83, 106);
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(132, 168, 198));
-    style.visuals.widgets.active.fg_stroke = Stroke::new(1.4, Color32::from_rgb(250, 251, 252));
-    style.visuals.widgets.open.weak_bg_fill = Color32::from_rgb(40, 52, 64);
-    style.visuals.widgets.open.bg_fill = Color32::from_rgb(40, 52, 64);
-    style.visuals.widgets.open.bg_stroke = Stroke::new(1.0, Color32::from_rgb(92, 115, 136));
-    style.visuals.widgets.open.fg_stroke = Stroke::new(1.4, Color32::from_rgb(247, 249, 250));
-    style.visuals.selection.bg_fill = Color32::from_rgb(57, 83, 106);
-    style.visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(180, 205, 226));
-    style.visuals.window_corner_radius = CornerRadius::same(14);
-    style.visuals.menu_corner_radius = CornerRadius::same(12);
-    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
-    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
-    style.visuals.widgets.active.corner_radius = CornerRadius::same(10);
-    style.visuals.widgets.open.corner_radius = CornerRadius::same(10);
-    ctx.set_style(style);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(12.0, 8.0);
+        style.spacing.menu_margin = egui::Margin::same(10);
+        style.spacing.indent = 18.0;
+        style.text_styles = [
+            (
+                egui::TextStyle::Heading,
+                egui::FontId::new(H1_SIZE, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Body,
+                egui::FontId::new(BODY_SIZE, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Button,
+                egui::FontId::new(BODY_SIZE, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Small,
+                egui::FontId::new(SMALL_SIZE, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Monospace,
+                egui::FontId::new(BODY_SIZE, egui::FontFamily::Monospace),
+            ),
+        ]
+        .into();
+        style.visuals.window_corner_radius = CornerRadius::same(14);
+        style.visuals.menu_corner_radius = CornerRadius::same(12);
+        style.visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+        style.visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+        style.visuals.widgets.active.corner_radius = CornerRadius::same(10);
+        style.visuals.widgets.open.corner_radius = CornerRadius::same(10);
+    });
 }
 
 fn format_number(value: i64) -> String {
@@ -3156,5 +3087,29 @@ fn format_number(value: i64) -> String {
         format!("-{formatted}")
     } else {
         formatted
+    }
+}
+
+#[cfg(test)]
+mod preview_cache_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_or_corrupt_frames_are_not_cache_hits() {
+        let id = NEXT_PREVIEW_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        let cache_dir = env::temp_dir().join(format!("file_indexer_cache_test_{}_{}", process::id(), id));
+        fs::create_dir_all(&cache_dir).unwrap();
+        let mut bmp = vec![0_u8; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        fs::write(cache_dir.join("frame_01.bmp"), &bmp).unwrap();
+        fs::write(cache_dir.join("complete"), "2").unwrap();
+        assert!(validated_ffmpeg_frame_paths(&cache_dir, 2).is_none());
+
+        fs::write(cache_dir.join("frame_02.bmp"), &bmp).unwrap();
+        assert_eq!(validated_ffmpeg_frame_paths(&cache_dir, 2).unwrap().len(), 2);
+
+        fs::write(cache_dir.join("frame_02.bmp"), b"invalid").unwrap();
+        assert!(validated_ffmpeg_frame_paths(&cache_dir, 2).is_none());
+        fs::remove_dir_all(cache_dir).unwrap();
     }
 }

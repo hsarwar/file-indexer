@@ -63,6 +63,8 @@ Or launch the built executable directly.
 
 The app expects a minimum window resolution of `1280x800`. It is designed to start large on launch so the result cards and controls do not overlap.
 
+Use the Light, Dark, or System buttons in the top bar to select egui's built-in theme. System follows the Windows theme preference.
+
 ## FFmpeg Preview
 
 For FFmpeg video previews, place `ffmpeg.exe` next to the app in one of these locations:
@@ -72,6 +74,8 @@ For FFmpeg video previews, place `ffmpeg.exe` next to the app in one of these lo
 - `ffmpeg\ffmpeg.exe`
 
 If FFmpeg is not found there, the app will also try `PATH`.
+
+Detailed video preview frames are cached in `.tmp\file_indexer_previews` next to the executable. Each running instance uses its own subfolder. Completed frame sets are reused during that session. A changed video file or different preview settings gets a fresh extraction. The app removes its subfolder on a normal exit.
 
 ## Tech Stack
 
