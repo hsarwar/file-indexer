@@ -10,6 +10,7 @@ use std::{
     hash::{Hash, Hasher},
     io::{Cursor, Read},
     mem::size_of,
+    path::{Path, PathBuf},
     os::windows::process::CommandExt,
     os::windows::ffi::OsStrExt,
     process::{self, Command},
@@ -30,6 +31,7 @@ use config::{
 };
 use eframe::egui::{self, CornerRadius, RichText, Vec2};
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader};
+use walkdir::WalkDir;
 use index::{
     FfmpegPreviewSettings, IndexStore, PreviewExtensionSettings, RootScanInfo, SearchResult,
 };
@@ -302,6 +304,13 @@ struct FileIndexerApp {
     active_tab: usize,
     next_tab_id: usize,
     db: IndexStore,
+    db_path: PathBuf,
+    storage_usage: StorageUsage,
+    storage_usage_sender: Sender<StorageUsage>,
+    storage_usage_receiver: Receiver<StorageUsage>,
+    storage_usage_in_flight: bool,
+    storage_usage_last_refresh: Instant,
+    clear_index_confirmation_open: bool,
     status: String,
     scan_state: Option<ScanState>,
     total_files: i64,
@@ -327,6 +336,18 @@ struct FileIndexerApp {
     selected_preview: SelectedPreviewState,
     card_previews: CardPreviewState,
     card_durations: CardDurationState,
+}
+
+#[derive(Clone, Copy, Default)]
+struct StorageUsage {
+    database_bytes: u64,
+    preview_bytes: u64,
+}
+
+impl StorageUsage {
+    fn total_bytes(self) -> u64 {
+        self.database_bytes.saturating_add(self.preview_bytes)
+    }
 }
 
 struct SearchTab {
@@ -434,7 +455,8 @@ impl FileIndexerApp {
             .and_then(|path| AppConfig::load(&path).ok());
         let db_path = database_path()?;
         let db_path_label = db_path.display().to_string();
-        let db = IndexStore::new(db_path)?;
+        let db = IndexStore::new(db_path.clone())?;
+        let (storage_usage_sender, storage_usage_receiver) = mpsc::channel();
         let config = db.load_app_config(legacy_config.as_ref())?;
         let ffmpeg_preview_settings = db
             .load_ffmpeg_preview_settings()
@@ -464,6 +486,13 @@ impl FileIndexerApp {
             active_tab: 0,
             next_tab_id: 2,
             db,
+            db_path,
+            storage_usage: StorageUsage::default(),
+            storage_usage_sender,
+            storage_usage_receiver,
+            storage_usage_in_flight: false,
+            storage_usage_last_refresh: Instant::now() - Duration::from_secs(10),
+            clear_index_confirmation_open: false,
             status: "Ready".to_string(),
             scan_state: None,
             total_files,
@@ -611,6 +640,81 @@ impl FileIndexerApp {
             }
         }
         self.selected_preview.workers = running;
+    }
+
+    fn stop_selected_preview_workers(&mut self) {
+        if let Some(cancel) = self.selected_preview.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        for worker in self.selected_preview.workers.drain(..) {
+            let _ = worker.join();
+        }
+        self.selected_preview.receiver = None;
+        self.selected_preview.loading = false;
+        self.selected_preview.selected_path = None;
+        self.selected_preview.textures.clear();
+    }
+
+    fn refresh_storage_usage(&mut self) {
+        if let Ok(usage) = self.storage_usage_receiver.try_recv() {
+            self.storage_usage = usage;
+            self.storage_usage_in_flight = false;
+        }
+        if self.storage_usage_in_flight
+            || self.storage_usage_last_refresh.elapsed() < Duration::from_secs(5)
+        {
+            return;
+        }
+        self.storage_usage_in_flight = true;
+        self.storage_usage_last_refresh = Instant::now();
+        let db_path = self.db_path.clone();
+        let sender = self.storage_usage_sender.clone();
+        thread::spawn(move || {
+            let _ = sender.send(measure_storage_usage(&db_path));
+        });
+    }
+
+    fn clear_preview_cache(&mut self) {
+        self.stop_selected_preview_workers();
+        match fs::remove_dir_all(preview_cache_root()) {
+            Ok(()) => {
+                self.storage_usage.preview_bytes = 0;
+                self.status = "Video preview cache cleared".to_string();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.storage_usage.preview_bytes = 0;
+                self.status = "Video preview cache is already empty".to_string();
+            }
+            Err(err) => self.status = format!("Could not clear preview cache: {err}"),
+        }
+        self.storage_usage_last_refresh = Instant::now() - Duration::from_secs(5);
+    }
+
+    fn clear_index_data(&mut self) {
+        if self.scan_state.is_some() {
+            self.status = "Wait for the current scan before clearing the index".to_string();
+            return;
+        }
+        match self.db.clear_index() {
+            Ok(()) => {
+                self.total_files = 0;
+                self.last_scan_label = "Never".to_string();
+                self.root_scan_info.clear();
+                for tab in &mut self.tabs {
+                    tab.results.clear();
+                    tab.total_matches = 0;
+                    tab.page = 0;
+                }
+                self.stop_selected_preview_workers();
+                self.clear_card_previews();
+                self.status = "Index cleared; settings and favorites retained".to_string();
+                self.storage_usage.database_bytes = fs::metadata(&self.db_path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+            }
+            Err(err) => self.status = format!("Could not clear index: {err}"),
+        }
+        self.storage_usage_last_refresh = Instant::now() - Duration::from_secs(5);
     }
 
     fn rerender_selected_preview(&mut self, ctx: &egui::Context) {
@@ -1302,6 +1406,7 @@ impl FileIndexerApp {
 impl eframe::App for FileIndexerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.reap_selected_preview_workers();
+        self.refresh_storage_usage();
         if self.startup_maximize_delay_frames > 0 {
             self.startup_maximize_delay_frames -= 1;
             if self.startup_maximize_delay_frames == 0 {
@@ -1348,14 +1453,12 @@ impl eframe::App for FileIndexerApp {
                                     .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                                     .inner_margin(egui::Margin::same(10))
                                     .show(ui, |ui| {
-                                        ui.set_max_width(420.0);
                                         ui.label(
-                                            RichText::new("SQLite DB")
-                                                .strong(),
-                                        );
-                                        ui.small(
-                                            RichText::new(self.db_path_label.as_str())
-                                                .size(SMALL_SIZE),
+                                            RichText::new(format!(
+                                                "Storage: {}",
+                                                format_storage_size(self.storage_usage.total_bytes())
+                                            ))
+                                            .strong(),
                                         );
                                     });
 
@@ -2117,8 +2220,8 @@ impl eframe::App for FileIndexerApp {
             egui::Window::new("Options")
                 .open(&mut popup_open)
                 .collapsible(false)
-                .resizable(false)
-                .default_width(520.0)
+                .resizable(true)
+                .default_width(620.0)
                 .frame(
                     egui::Frame::new()
                         .fill(ctx.style().visuals.window_fill)
@@ -2227,9 +2330,64 @@ impl eframe::App for FileIndexerApp {
                                 self.commit_preview_extension_settings(ctx);
                             }
                         }
+
+                        ui.separator();
+                        ui.heading("Storage");
+                        ui.label(format!(
+                            "Index database: {} (includes SQLite journal files)",
+                            format_storage_size(self.storage_usage.database_bytes)
+                        ));
+                        ui.add(egui::Label::new(self.db_path_label.as_str()).wrap());
+                        if ui.button("Copy database path").clicked() {
+                            ui.ctx().copy_text(self.db_path_label.clone());
+                        }
+                        ui.add_space(8.0);
+                        let cache_path = preview_cache_root().display().to_string();
+                        ui.label(format!(
+                            "Video preview cache: {}",
+                            format_storage_size(self.storage_usage.preview_bytes)
+                        ));
+                        ui.add(egui::Label::new(cache_path.as_str()).wrap());
+                        if ui.button("Copy cache path").clicked() {
+                            ui.ctx().copy_text(cache_path);
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Clear preview cache").clicked() {
+                                self.clear_preview_cache();
+                            }
+                            if ui.add_enabled(
+                                self.scan_state.is_none(),
+                                egui::Button::new("Clear index data…"),
+                            ).clicked() {
+                                self.clear_index_confirmation_open = true;
+                            }
+                        });
+                        ui.label(self.status.as_str());
                     });
                 });
             self.options_popup_open = popup_open;
+        }
+
+        if self.clear_index_confirmation_open {
+            egui::Window::new("Clear index data?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Remove indexed file records? Settings and favorites will remain.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.clear_index_confirmation_open = false;
+                        }
+                        if ui.add_enabled(
+                            self.scan_state.is_none(),
+                            egui::Button::new("Clear index data"),
+                        ).clicked() {
+                            self.clear_index_data();
+                            self.clear_index_confirmation_open = false;
+                        }
+                    });
+                });
         }
 
         if self.favorites_popup_open {
@@ -2312,13 +2470,7 @@ impl eframe::App for FileIndexerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(cancel) = self.selected_preview.cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        for worker in self.selected_preview.workers.drain(..) {
-            let _ = worker.join();
-        }
-        cleanup_preview_temp_root();
+        self.stop_selected_preview_workers();
     }
 }
 
@@ -2694,7 +2846,7 @@ fn preview_temp_dir(
     ffmpeg_preview_settings: Option<FfmpegPreviewSettings>,
 ) -> Result<std::path::PathBuf> {
     let mut hasher = DefaultHasher::new();
-    const PREVIEW_CACHE_VERSION: u32 = 3;
+    const PREVIEW_CACHE_VERSION: u32 = 5;
     PREVIEW_CACHE_VERSION.hash(&mut hasher);
     kind.hash(&mut hasher);
     path.hash(&mut hasher);
@@ -2738,16 +2890,16 @@ fn validate_ffmpeg_frames(paths: &[std::path::PathBuf], expected_count: usize) -
         anyhow::bail!("expected {expected_count} preview frames, found {}", paths.len());
     }
     for (index, path) in paths.iter().enumerate() {
-        let expected_name = format!("frame_{:02}.bmp", index + 1);
+        let expected_name = format!("frame_{:02}.jpg", index + 1);
         if path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str())
-            || fs::metadata(path)?.len() < 54
+            || fs::metadata(path)?.len() < 100
         {
             anyhow::bail!("invalid preview frame: {}", path.display());
         }
-        let mut header = [0_u8; 2];
+        let mut header = [0_u8; 3];
         fs::File::open(path)?.read_exact(&mut header)?;
-        if header != *b"BM" {
-            anyhow::bail!("invalid BMP preview frame: {}", path.display());
+        if header != [0xff, 0xd8, 0xff] {
+            anyhow::bail!("invalid JPEG preview frame: {}", path.display());
         }
     }
     Ok(())
@@ -2764,7 +2916,7 @@ fn discover_ffmpeg_frame_paths(output_dir: &std::path::Path) -> Vec<std::path::P
             frame_path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("bmp"))
+                .map(|ext| ext.eq_ignore_ascii_case("jpg"))
                 .unwrap_or(false)
         })
         .collect::<Vec<_>>();
@@ -2785,13 +2937,37 @@ fn app_temp_root() -> std::path::PathBuf {
 }
 
 fn preview_cache_root() -> std::path::PathBuf {
-    app_temp_root()
-        .join("file_indexer_previews")
-        .join(process::id().to_string())
+    app_temp_root().join("file_indexer_previews")
 }
 
-fn cleanup_preview_temp_root() {
-    let _ = fs::remove_dir_all(preview_cache_root());
+fn measure_storage_usage(db_path: &Path) -> StorageUsage {
+    let database_bytes = [
+        db_path.to_path_buf(),
+        PathBuf::from(format!("{}-wal", db_path.display())),
+        PathBuf::from(format!("{}-shm", db_path.display())),
+    ]
+    .into_iter()
+    .filter_map(|path| fs::metadata(path).ok().map(|metadata| metadata.len()))
+    .fold(0_u64, u64::saturating_add);
+    let preview_bytes = WalkDir::new(preview_cache_root())
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| entry.metadata().ok().map(|metadata| metadata.len()))
+        .fold(0_u64, u64::saturating_add);
+    StorageUsage { database_bytes, preview_bytes }
+}
+
+fn format_storage_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
 }
 
 fn log_preview_timing(path: &str, stage: &str, elapsed: std::time::Duration) {
@@ -2852,7 +3028,7 @@ fn run_ffmpeg_preview_frames(
     command.arg("-y").arg("-loglevel").arg("error");
 
     for (index, seek_secs) in seek_times.iter().enumerate() {
-        let output_path = output_dir.join(format!("frame_{:02}.bmp", index + 1));
+        let output_path = output_dir.join(format!("frame_{:02}.jpg", index + 1));
         command
             .arg("-ss")
             .arg(seek_secs.to_string())
@@ -2864,7 +3040,9 @@ fn run_ffmpeg_preview_frames(
             .arg("-frames:v")
             .arg("1")
             .arg("-vf")
-            .arg("scale=360:-1:force_original_aspect_ratio=decrease")
+            .arg("scale=320:-1:force_original_aspect_ratio=decrease")
+            .arg("-q:v")
+            .arg("5")
             .arg(output_path);
     }
 
@@ -3099,16 +3277,16 @@ mod preview_cache_tests {
         let id = NEXT_PREVIEW_JOB_ID.fetch_add(1, Ordering::Relaxed);
         let cache_dir = env::temp_dir().join(format!("file_indexer_cache_test_{}_{}", process::id(), id));
         fs::create_dir_all(&cache_dir).unwrap();
-        let mut bmp = vec![0_u8; 54];
-        bmp[..2].copy_from_slice(b"BM");
-        fs::write(cache_dir.join("frame_01.bmp"), &bmp).unwrap();
+        let mut jpeg = vec![0_u8; 100];
+        jpeg[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+        fs::write(cache_dir.join("frame_01.jpg"), &jpeg).unwrap();
         fs::write(cache_dir.join("complete"), "2").unwrap();
         assert!(validated_ffmpeg_frame_paths(&cache_dir, 2).is_none());
 
-        fs::write(cache_dir.join("frame_02.bmp"), &bmp).unwrap();
+        fs::write(cache_dir.join("frame_02.jpg"), &jpeg).unwrap();
         assert_eq!(validated_ffmpeg_frame_paths(&cache_dir, 2).unwrap().len(), 2);
 
-        fs::write(cache_dir.join("frame_02.bmp"), b"invalid").unwrap();
+        fs::write(cache_dir.join("frame_02.jpg"), b"invalid").unwrap();
         assert!(validated_ffmpeg_frame_paths(&cache_dir, 2).is_none());
         fs::remove_dir_all(cache_dir).unwrap();
     }

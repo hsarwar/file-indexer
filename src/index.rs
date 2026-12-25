@@ -65,11 +65,68 @@ pub struct IndexStore {
     db_path: PathBuf,
 }
 
+#[cfg(test)]
+mod clear_index_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_index_keeps_saved_settings() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "file_indexer_clear_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let store = IndexStore::new(test_dir.join("index.sqlite3")).unwrap();
+        {
+            let conn = store.open().unwrap();
+            conn.execute(
+                "INSERT INTO roots (root_path, last_scan_unix_secs) VALUES ('C:', 1)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO files (root_path, full_path, filename, normalized_filename, extension, modified_unix_secs, size_bytes) VALUES ('C:', 'C:/example.txt', 'example.txt', 'example.txt', 'txt', 1, 1)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('preview_setting', 'kept')",
+                [],
+            ).unwrap();
+        }
+
+        store.clear_index().unwrap();
+        let conn = store.open().unwrap();
+        for table in ["files", "roots"] {
+            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+        let setting: String = conn.query_row(
+            "SELECT value FROM app_settings WHERE key = 'preview_setting'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(setting, "kept");
+        drop(conn);
+        drop(store);
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+}
+
 impl IndexStore {
     pub fn new(db_path: PathBuf) -> Result<Self> {
         let store = Self { db_path };
         store.initialize()?;
         Ok(store)
+    }
+
+    pub fn clear_index(&self) -> Result<()> {
+        let mut conn = self.open()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM file_trigrams", [])?;
+        tx.execute("DELETE FROM files", [])?;
+        tx.execute("DELETE FROM roots", [])?;
+        tx.commit()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
     }
 
     pub fn replace_all(&self, roots: &[String], records: &[FileRecord]) -> Result<()> {

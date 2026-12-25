@@ -75,7 +75,9 @@ For FFmpeg video previews, place `ffmpeg.exe` next to the app in one of these lo
 
 If FFmpeg is not found there, the app will also try `PATH`.
 
-Detailed video preview frames are cached in `.tmp\file_indexer_previews` next to the executable. Each running instance uses its own subfolder. Completed frame sets are reused during that session. A changed video file or different preview settings gets a fresh extraction. The app removes its subfolder on a normal exit.
+Detailed video preview frames are cached in `.tmp\file_indexer_previews` next to the executable and reused across launches. A changed video file or different preview settings gets a fresh extraction. Frames are scaled to at most 320 pixels wide and saved as compressed JPEGs.
+
+The top bar shows combined storage usage. Options shows the exact database and preview cache paths, their sizes, and controls to clear either one. Clearing index data keeps app settings and favorites.
 
 ## Tech Stack
 
