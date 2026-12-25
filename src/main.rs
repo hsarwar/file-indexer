@@ -43,12 +43,16 @@ use windows::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
             DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, ReleaseDC,
         },
-        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            Diagnostics::Debug::MessageBeep,
+        },
         UI::{
             Shell::{
                 IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
                 SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
             },
+            WindowsAndMessaging::MB_ICONASTERISK,
         },
     },
 };
@@ -1378,6 +1382,7 @@ impl FileIndexerApp {
                             "Scan complete: {} files indexed, {} skipped",
                             stats.indexed_files, stats.skipped_entries
                         );
+                        let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
                         refresh_search = true;
                         clear_scan = true;
                     }
