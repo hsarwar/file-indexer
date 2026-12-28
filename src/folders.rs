@@ -89,7 +89,7 @@ fn folder_path(raw: &str) -> Result<String> {
 }
 
 #[cfg(windows)]
-fn browse() -> Result<Option<String>> {
+pub(super) fn browse() -> Result<Option<String>> {
     use windows::Win32::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
         UI::Shell::{
@@ -123,7 +123,7 @@ fn browse() -> Result<Option<String>> {
     }
 }
 #[cfg(not(windows))]
-fn browse() -> Result<Option<String>> {
+pub(super) fn browse() -> Result<Option<String>> {
     for (tool, args) in [
         (
             "zenity",

@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "file-indexer"
-version = "0.1.15"
+version = "0.1.17"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1102,6 +1102,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "walkdir",
  "windows 0.61.3",
  "winresource",

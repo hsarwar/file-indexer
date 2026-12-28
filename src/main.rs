@@ -3,6 +3,7 @@
 mod config;
 mod header;
 mod folders;
+mod playlist;
 use header::{HeaderIcons, Icon};
 mod index;
 mod scanner;
@@ -117,6 +118,7 @@ struct FileIndexerApp {
     icons: HeaderIcons,
     config: AppConfig,
     folders: folders::FolderPanel,
+    playlist: playlist::Export,
     tabs: Vec<SearchTab>,
     active_tab: usize,
     next_tab_id: usize,
@@ -331,6 +333,7 @@ impl FileIndexerApp {
             icons: HeaderIcons::load(&cc.egui_ctx)?,
             config,
             folders: Default::default(),
+            playlist: Default::default(),
             tabs: vec![SearchTab::new(1)],
             active_tab: 0,
             next_tab_id: 2,
@@ -762,77 +765,6 @@ impl FileIndexerApp {
                 tab.total_matches = 0;
                 self.clear_card_previews();
                 self.status = format!("Search failed: {err}");
-            }
-        }
-    }
-
-    fn export_active_search_m3u(&mut self) {
-        let (query, sort_field, sort_direction) = {
-            let tab = self.active_tab();
-            (
-                tab.query.trim().to_string(),
-                tab.sort_field.clone(),
-                tab.sort_direction.clone(),
-            )
-        };
-
-        if query.is_empty() {
-            self.status = "Enter a search query before exporting".to_string();
-            return;
-        }
-
-        let paths = match self
-            .db
-            .export_playlist_paths(&query, &sort_field, &sort_direction)
-        {
-            Ok(paths) => paths,
-            Err(err) => {
-                self.status = format!("Export failed: {err}");
-                return;
-            }
-        };
-
-        if paths.is_empty() {
-            self.status = "No search results to export".to_string();
-            return;
-        }
-
-        #[cfg(not(windows))]
-        let export_dir = dirs::download_dir().or_else(dirs::home_dir)
-            .unwrap_or_else(env::temp_dir).join("file-indexer-exports");
-        #[cfg(windows)]
-        let export_dir = match env::current_dir() {
-            Ok(dir) => dir.join("exports"),
-            Err(err) => {
-                self.status = format!("Export failed: {err}");
-                return;
-            }
-        };
-        if let Err(err) = fs::create_dir_all(&export_dir) {
-            self.status = format!("Export failed: {err}");
-            return;
-        }
-
-        let timestamp = Local::now().format("%Y%m%d-%H%M%S");
-        let file_name = format!("{}-{timestamp}.m3u", sanitize_export_name(&query));
-        let export_path = export_dir.join(file_name);
-
-        let mut playlist = String::from("#EXTM3U\n");
-        for path in &paths {
-            playlist.push_str(path);
-            playlist.push('\n');
-        }
-
-        match fs::write(&export_path, playlist) {
-            Ok(()) => {
-                self.status = format!(
-                    "Exported {} paths to {}",
-                    paths.len(),
-                    export_path.display()
-                );
-            }
-            Err(err) => {
-                self.status = format!("Export failed: {err}");
             }
         }
     }
@@ -1462,7 +1394,7 @@ impl eframe::App for FileIndexerApp {
                 }
 
                 let mut keyboard_selection_changed = false;
-                if !ctx.wants_keyboard_input() {
+                if !ctx.wants_keyboard_input() && !self.playlist.is_open() {
                     let move_down = ctx.input(|input| input.key_pressed(egui::Key::ArrowDown));
                     let move_up = ctx.input(|input| input.key_pressed(egui::Key::ArrowUp));
                     if move_down {
@@ -1653,6 +1585,7 @@ impl eframe::App for FileIndexerApp {
         self.pump_card_preview_queue(ctx);
 
         self.show_folders(ctx);
+        self.playlist.show(ctx);
 
         if self.options_popup_open {
             let mut popup_open = self.options_popup_open;
@@ -1928,39 +1861,6 @@ impl SearchTab {
             total_matches: 0,
             sort_field: favorite.sort_field.clone(),
             sort_direction: favorite.sort_direction.clone(),
-        }
-    }
-}
-
-fn sanitize_export_name(value: &str) -> String {
-    let sanitized: String = value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    sanitized
-        .trim_matches('-')
-        .chars()
-        .take(48)
-        .collect::<String>()
-        .if_empty_then("search-results")
-}
-
-trait IfEmptyThen {
-    fn if_empty_then(self, fallback: &str) -> String;
-}
-
-impl IfEmptyThen for String {
-    fn if_empty_then(self, fallback: &str) -> String {
-        if self.is_empty() {
-            fallback.to_string()
-        } else {
-            self
         }
     }
 }

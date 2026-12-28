@@ -152,9 +152,9 @@ impl FileIndexerApp {
                     {
                         self.favorites_popup_open = true;
                     }
-                    let has_query = !self.active_tab().query.trim().is_empty();
+                    let has_results = self.active_tab().total_matches > 0 && !self.active_tab().query.trim().is_empty();
                     if ui
-                        .add_enabled(has_query, self.icons.button(Icon::Export, "Export M3U"))
+                        .add_enabled(has_results, self.icons.button(Icon::Export, "Export M3U…"))
                         .clicked()
                     {
                         self.export_active_search_m3u();
