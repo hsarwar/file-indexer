@@ -25,6 +25,8 @@ pub struct ScanResult {
     pub stats: ScanStats,
     pub visited_roots: Vec<String>,
     pub cancelled: bool,
+    pub unreadable: HashSet<PathBuf>,
+    pub offline: Vec<String>,
 }
 
 pub fn scan_roots<F>(
@@ -40,24 +42,35 @@ where
     let mut stats = ScanStats::default();
     let mut visited_roots = Vec::new();
     let mut examined_entries = 0;
+    let mut unreadable = HashSet::new();
+    let mut offline = Vec::new();
     #[cfg(not(windows))]
-    let app_dirs = [crate::config::app_data_dir().ok(), Some(crate::app_temp_root())];
+    let app_dirs = [
+        crate::config::app_data_dir().ok(),
+        Some(crate::app_temp_root()),
+    ];
 
     for (root_index, root) in roots.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        visited_roots.push(root.clone());
+        let before = records.len();
         progress(root, stats.indexed_files, examined_entries, root_index);
         let root_path = PathBuf::from(root);
+        if !root_path.is_dir() || std::fs::read_dir(&root_path).is_err() {
+            offline.push(root.clone());
+            continue;
+        }
         let entries = WalkDir::new(&root_path).follow_links(false).into_iter();
-        #[cfg(not(windows))]
+        #[cfg(windows)]
+        let app_dirs = [Some(crate::app_temp_root())];
         let entries = entries.filter_entry(|entry| {
             // Visit nested selections once, under their own root. Never index our preview JPEGs.
             let path = entry.path();
             !entry.file_type().is_dir()
                 || (!app_dirs.iter().flatten().any(|dir| path == dir)
-                    && (entry.depth() == 0 || !roots.iter().any(|r| path == std::path::Path::new(r))))
+                    && (entry.depth() == 0
+                        || !roots.iter().any(|r| path == std::path::Path::new(r))))
         });
         for entry in entries {
             if cancel.load(Ordering::Relaxed) {
@@ -86,7 +99,8 @@ where
                                 .and_then(|value| value.to_str())
                                 .map(|value| value.to_ascii_lowercase())
                                 .unwrap_or_default();
-                            if !filter.extensions.is_empty() && !filter.extensions.contains(&extension)
+                            if !filter.extensions.is_empty()
+                                && !filter.extensions.contains(&extension)
                             {
                                 stats.skipped_entries += 1;
                                 continue;
@@ -99,14 +113,28 @@ where
                                 stats.skipped_entries += 1;
                             }
                         }
-                        Err(_) => stats.skipped_entries += 1,
+                        Err(_) => {
+                            unreadable.insert(entry.path().to_owned());
+                            stats.skipped_entries += 1;
+                        }
                     }
                 }
-                Err(_) => stats.skipped_entries += 1,
+                Err(err) => {
+                    let failed = err.path().unwrap_or(&root_path);
+                    unreadable.insert(failed.to_owned());
+                    stats.skipped_entries += 1;
+                }
             }
         }
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        if unreadable.contains(&root_path) || std::fs::read_dir(&root_path).is_err() {
+            records.truncate(before);
+            stats.indexed_files = before;
+            offline.push(root.clone());
+        } else {
+            visited_roots.push(root.clone());
         }
         progress(root, stats.indexed_files, examined_entries, root_index + 1);
     }
@@ -115,6 +143,8 @@ where
         records,
         stats,
         visited_roots,
+        unreadable,
+        offline,
         cancelled: cancel.load(Ordering::Relaxed),
     }
 }
@@ -132,7 +162,10 @@ mod tests {
         std::fs::write(child.join("Film.mp4"), b"test").unwrap();
         std::fs::write(child.join("film.mp4"), b"test").unwrap();
         let roots = [base.display().to_string(), child.display().to_string()];
-        let filter = ScanFilter { extensions: HashSet::new(), min_size_bytes: 0 };
+        let filter = ScanFilter {
+            extensions: HashSet::new(),
+            min_size_bytes: 0,
+        };
         let result = scan_roots(&roots, &filter, &AtomicBool::new(false), |_, _, _, _| {});
         assert_eq!(result.records.len(), 2);
         assert!(result.records.iter().all(|r| r.root == roots[1]));

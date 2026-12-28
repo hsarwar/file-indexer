@@ -812,7 +812,7 @@ mod tests {
         );
         let db = IndexStore::new(temp.join("test.db"))?;
         assert_eq!(db.load_ffmpeg_preview_settings()?.thumbnail_count, 10);
-        db.replace_all(&roots, &scan.records, None, false, |_| {})?;
+        db.apply_scan(&scan, &roots, &AtomicBool::new(false), |_| {})?;
         let page = db.search("example", 10, 0, &SortField::Name, &SortDirection::Desc)?;
         assert_eq!(page.total_matches, 1);
         assert_eq!(

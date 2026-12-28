@@ -1,3 +1,4 @@
+mod folder_store;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -11,7 +12,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::config::{
     AppConfig, DEFAULT_MIN_INDEX_SIZE_BYTES, FavoriteSearch, SortDirection, SortField,
-    available_roots, default_indexed_extensions,
+    default_indexed_extensions,
 };
 
 #[derive(Debug, Clone)]
@@ -68,7 +69,6 @@ pub struct IndexStore {
 #[cfg(test)]
 mod clear_index_tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn clearing_index_keeps_saved_settings() {
@@ -111,55 +111,6 @@ mod clear_index_tests {
         std::fs::remove_dir_all(test_dir).unwrap();
     }
 
-    #[test]
-    fn cancelled_rebuild_marks_partial_index_until_full_rebuild() {
-        let test_dir = std::env::temp_dir().join(format!(
-            "file_indexer_partial_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let store = IndexStore::new(test_dir.join("index.sqlite3")).unwrap();
-        let root = "C:".to_string();
-        let record = FileRecord {
-            root: root.clone(),
-            full_path: "C:/example.txt".to_string(),
-            filename: "example.txt".to_string(),
-            normalized_filename: "example.txt".to_string(),
-            normalized_full_path: "c:/example.txt".to_string(),
-            extension: "txt".to_string(),
-            modified_unix_secs: 1,
-            size_bytes: 1,
-        };
-        let cancel = AtomicBool::new(true);
-        let (_, partial) = store
-            .replace_all(&[root.clone()], &[record.clone()], Some(&cancel), false, |_| {})
-            .unwrap();
-        assert!(partial);
-        assert!(store.index_is_partial().unwrap());
-        assert_eq!(store.total_files().unwrap(), 0);
-
-        let (saved, partial) = store
-            .replace_all(&[root.clone()], &[record.clone()], None, true, |_| {})
-            .unwrap();
-        assert_eq!(saved, 1);
-        assert!(partial);
-        assert!(store.index_is_partial().unwrap());
-        assert_eq!(store.total_files().unwrap(), 1);
-
-        cancel.store(false, Ordering::Relaxed);
-        let (saved, partial) = store
-            .replace_all(&[root], &[record], Some(&cancel), false, |_| {})
-            .unwrap();
-        assert_eq!(saved, 1);
-        assert!(!partial);
-        assert!(!store.index_is_partial().unwrap());
-        assert_eq!(store.total_files().unwrap(), 1);
-        drop(store);
-        std::fs::remove_dir_all(test_dir).unwrap();
-    }
 }
 
 impl IndexStore {
@@ -184,89 +135,6 @@ impl IndexStore {
     pub fn index_is_partial(&self) -> Result<bool> {
         let conn = self.open()?;
         Ok(load_optional_setting_string(&conn, "index_partial")?.as_deref() == Some("1"))
-    }
-
-    pub fn replace_all<F>(
-        &self,
-        roots: &[String],
-        records: &[FileRecord],
-        cancel: Option<&AtomicBool>,
-        already_partial: bool,
-        mut progress: F,
-    ) -> Result<(usize, bool)>
-    where
-        F: FnMut(usize),
-    {
-        let mut conn = self.open()?;
-        let tx = conn.transaction()?;
-
-        tx.execute("DELETE FROM file_trigrams", [])?;
-        tx.execute("DELETE FROM files", [])?;
-        tx.execute("DELETE FROM roots", [])?;
-
-        {
-            let mut root_stmt =
-                tx.prepare("INSERT INTO roots (root_path, last_scan_unix_secs) VALUES (?1, ?2)")?;
-            let now = now_unix_secs();
-            for root in roots {
-                root_stmt.execute(params![root, now])?;
-            }
-        }
-
-        let mut saved_files = 0;
-        progress(saved_files);
-        {
-            let mut file_stmt = tx.prepare(
-                "INSERT INTO files (
-                    root_path,
-                    full_path,
-                    filename,
-                    normalized_filename,
-                    normalized_full_path,
-                    extension,
-                    modified_unix_secs,
-                    size_bytes
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-
-            let mut trigram_stmt =
-                tx.prepare("INSERT INTO file_trigrams (trigram, file_id) VALUES (?1, ?2)")?;
-
-            for record in records {
-                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    break;
-                }
-                file_stmt.execute(params![
-                    record.root,
-                    record.full_path,
-                    record.filename,
-                    record.normalized_filename,
-                    record.normalized_full_path,
-                    record.extension,
-                    record.modified_unix_secs,
-                    record.size_bytes
-                ])?;
-                let file_id = tx.last_insert_rowid();
-
-                for trigram in unique_trigrams(&record.normalized_filename) {
-                    trigram_stmt.execute(params![trigram, file_id])?;
-                }
-                saved_files += 1;
-                if saved_files % 1_000 == 0 {
-                    progress(saved_files);
-                }
-            }
-        }
-        progress(saved_files);
-        let partial = already_partial || saved_files < records.len();
-        tx.execute(
-            "INSERT INTO app_settings (key, value) VALUES ('index_partial', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [if partial { "1" } else { "0" }],
-        )?;
-        tx.commit()?;
-        // Repeated full rebuilds would otherwise leave the DB and WAL files bloated on disk.
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
-        Ok((saved_files, partial))
     }
 
     pub fn search(
@@ -360,7 +228,7 @@ impl IndexStore {
 
     pub fn last_scan_unix_secs(&self) -> Result<Option<i64>> {
         let conn = self.open()?;
-        let value = conn.query_row("SELECT MAX(last_scan_unix_secs) FROM roots", [], |row| {
+        let value = conn.query_row("SELECT MAX(last_scan_unix_secs) FROM roots WHERE last_scan_unix_secs > 0", [], |row| {
             row.get::<_, Option<i64>>(0)
         })?;
         Ok(value)
@@ -472,7 +340,7 @@ impl IndexStore {
             Some(value) => value,
             None => legacy
                 .map(|config| config.selected_roots.clone())
-                .unwrap_or_else(available_roots),
+                .unwrap_or_default(),
         };
         let favorites = match load_optional_setting_json::<Vec<FavoriteSearch>>(
             &conn,
@@ -568,6 +436,7 @@ impl IndexStore {
                 file_id INTEGER NOT NULL,
                 FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE
             );
+            CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_path);
             CREATE INDEX IF NOT EXISTS idx_files_normalized_filename
                 ON files(normalized_filename);
             CREATE INDEX IF NOT EXISTS idx_file_trigrams_trigram
@@ -588,8 +457,10 @@ impl IndexStore {
     }
 
     fn open(&self) -> Result<Connection> {
-        Connection::open(&self.db_path)
-            .with_context(|| format!("failed to open database at {}", self.db_path.display()))
+        let conn = Connection::open(&self.db_path)
+            .with_context(|| format!("failed to open database at {}", self.db_path.display()))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(conn)
     }
 }
 

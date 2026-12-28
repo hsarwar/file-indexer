@@ -60,7 +60,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            selected_roots: available_roots(),
+            selected_roots: Vec::new(),
             favorites: Vec::new(),
             index_all_extensions: false,
             indexed_extensions: default_indexed_extensions(),
@@ -115,28 +115,6 @@ pub fn config_path() -> Result<PathBuf> {
 
 pub fn database_path() -> Result<PathBuf> {
     Ok(storage_dir()?.join("index.sqlite3"))
-}
-
-#[cfg(not(windows))]
-pub fn available_roots() -> Vec<String> {
-    dirs::home_dir()
-        .and_then(|home| home.canonicalize().ok())
-        .filter(|home| home.parent().is_some())
-        .and_then(|home| home.into_os_string().into_string().ok())
-        .into_iter()
-        .collect()
-}
-
-#[cfg(windows)]
-pub fn available_roots() -> Vec<String> {
-    let mut roots = Vec::new();
-    for letter in b'A'..=b'Z' {
-        let candidate = format!("{}:\\", letter as char);
-        if Path::new(&candidate).exists() {
-            roots.push(candidate);
-        }
-    }
-    roots
 }
 
 pub fn default_indexed_extensions() -> String {

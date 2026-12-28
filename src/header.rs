@@ -21,8 +21,7 @@ pub(super) enum Icon {
     Favorite,
     Export,
     Folders,
-    Drives,
-    Options,
+    Options = 5, // Cell 4 in the toolbar atlas is reserved.
     Light,
     Dark,
     System,
@@ -52,7 +51,7 @@ impl HeaderIcons {
         })
     }
 
-    fn image(&self, icon: Icon) -> egui::Image<'static> {
+    pub(super) fn image(&self, icon: Icon) -> egui::Image<'static> {
         let [width, height] = self.toolbar.size();
         let step = height as f32 / width as f32;
         let left = icon as usize as f32 * step;
@@ -160,16 +159,12 @@ impl FileIndexerApp {
                     {
                         self.export_active_search_m3u();
                     }
-                    let locations = if cfg!(windows) {
-                        Icon::Drives
-                    } else {
-                        Icon::Folders
-                    };
+                    let locations = Icon::Folders;
                     if ui
                         .add(self.icons.button(locations, LOCATIONS_LABEL))
                         .clicked()
                     {
-                        self.drives_popup_open = true;
+                        self.folders_popup_open = true;
                     }
                     if ui
                         .add(self.icons.button(Icon::Options, "Options"))

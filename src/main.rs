@@ -2,6 +2,7 @@
 
 mod config;
 mod header;
+mod folders;
 use header::{HeaderIcons, Icon};
 mod index;
 mod scanner;
@@ -29,7 +30,7 @@ use std::process::Command;
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use config::{
-    AppConfig, FavoriteSearch, SortDirection, SortField, available_roots, config_path,
+    AppConfig, FavoriteSearch, SortDirection, SortField, config_path,
     database_path, default_indexed_extensions,
 };
 use eframe::egui::{self, CornerRadius, RichText, Vec2};
@@ -62,7 +63,6 @@ use windows::{
         },
     },
 };
-use scanner::ScanStats;
 use scanner::ScanFilter;
 
 const PAGE_SIZE: usize = 100;
@@ -83,7 +83,7 @@ const PKEY_MEDIA_DURATION: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x64440490_4c8b_11d1_8b70_080036b11a03),
     pid: 3,
 };
-const LOCATIONS_LABEL: &str = if cfg!(windows) { "Drives" } else { "Folders" };
+const LOCATIONS_LABEL: &str = "Folders";
 const CARD_PREVIEW_WIDTH: f32 = 220.0;
 const CARD_PREVIEW_HEIGHT: f32 = 124.0;
 const RESULT_CARD_ROW_HEIGHT: f32 = 168.0;
@@ -116,11 +116,7 @@ fn main() -> Result<()> {
 struct FileIndexerApp {
     icons: HeaderIcons,
     config: AppConfig,
-    available_roots: Vec<String>,
-    #[cfg(not(windows))]
-    folder_input: String,
-    #[cfg(not(windows))]
-    folder_error: Option<String>,
+    folders: folders::FolderPanel,
     tabs: Vec<SearchTab>,
     active_tab: usize,
     next_tab_id: usize,
@@ -142,7 +138,7 @@ struct FileIndexerApp {
     root_scan_info: HashMap<String, RootScanInfo>,
     favorites_popup_open: bool,
     favorites_filter: String,
-    drives_popup_open: bool,
+    folders_popup_open: bool,
     options_popup_open: bool,
     ffmpeg_preview_settings: FfmpegPreviewSettings,
     ffmpeg_thumbnail_count_input: String,
@@ -294,11 +290,7 @@ enum ScanMessage {
         completed_roots: usize,
     },
     Saving { saved_files: usize, total_files: usize },
-    Completed {
-        stats: ScanStats,
-        saved_files: usize,
-        partial: bool,
-    },
+    Completed { message: String },
     Failed { message: String },
 }
 
@@ -313,13 +305,8 @@ impl FileIndexerApp {
         let db_path_label = db_path.display().to_string();
         let db = IndexStore::new(db_path.clone())?;
         let (storage_usage_sender, storage_usage_receiver) = mpsc::channel();
-        let config = db.load_app_config(legacy_config.as_ref())?;
-        let mut roots = available_roots();
-        for root in &config.selected_roots {
-            if !roots.contains(root) {
-                roots.push(root.clone());
-            }
-        }
+        let mut config = db.load_app_config(legacy_config.as_ref())?;
+        folders::restore_folders(&db, &mut config)?;
         let ffmpeg_preview_settings = db
             .load_ffmpeg_preview_settings()
             .unwrap_or(FfmpegPreviewSettings {
@@ -343,11 +330,7 @@ impl FileIndexerApp {
         Ok(Self {
             icons: HeaderIcons::load(&cc.egui_ctx)?,
             config,
-            available_roots: roots,
-            #[cfg(not(windows))]
-            folder_input: String::new(),
-            #[cfg(not(windows))]
-            folder_error: None,
+            folders: Default::default(),
             tabs: vec![SearchTab::new(1)],
             active_tab: 0,
             next_tab_id: 2,
@@ -369,7 +352,7 @@ impl FileIndexerApp {
             root_scan_info,
             favorites_popup_open: false,
             favorites_filter: String::new(),
-            drives_popup_open: false,
+            folders_popup_open: false,
             options_popup_open: false,
             ffmpeg_thumbnail_count_input: ffmpeg_preview_settings.thumbnail_count.to_string(),
             preview_image_extensions_input: preview_extension_settings.image_extensions.clone(),
@@ -553,6 +536,8 @@ impl FileIndexerApp {
                 self.index_is_partial = false;
                 self.last_scan_label = "Never".to_string();
                 self.root_scan_info.clear();
+                self.folders.notice.clear();
+                self.folders.confirm = None;
                 for tab in &mut self.tabs {
                     tab.results.clear();
                     tab.total_matches = 0;
@@ -1015,22 +1000,18 @@ impl FileIndexerApp {
         self.status = "Search tab closed".to_string();
     }
 
-    fn start_scan(&mut self) {
-        if self.scan_state.is_some() {
+    fn start_scan(&mut self, selected_roots: Vec<String>) {
+        if self.scan_state.is_some() || selected_roots.is_empty() {
             return;
         }
-
+        if self.min_index_size_bytes_input.trim().parse::<u64>().is_err() {
+            self.folders.notice = "Enter a valid minimum size in bytes.".into();
+            return;
+        }
         self.commit_scan_filters();
-        let selected_roots = self.config.selected_roots.clone();
-        if selected_roots.is_empty() {
-            self.status = "Select at least one location before scanning".to_string();
-            return;
-        }
-        #[cfg(not(windows))]
-        if let Some(root) = selected_roots.iter().find(|root| fs::read_dir(root).is_err()) {
-            self.status = format!("Cannot access {root}. Mount it or deselect it in Folders.");
-            return;
-        }
+        self.folders.notice.clear();
+        self.folders.confirm = None;
+        let owners = self.config.selected_roots.clone();
         let scan_filter = ScanFilter {
             extensions: if self.config.index_all_extensions {
                 Default::default()
@@ -1040,15 +1021,7 @@ impl FileIndexerApp {
             min_size_bytes: self.config.min_index_size_bytes,
         };
 
-        self.save_config();
-        let db_path = match database_path() {
-            Ok(path) => path,
-            Err(err) => {
-                self.status = format!("Failed to resolve database path: {err}");
-                return;
-            }
-        };
-
+        let db_path = self.db_path.clone();
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.status = "Starting scan...".to_string();
@@ -1063,9 +1036,15 @@ impl FileIndexerApp {
         });
 
         thread::spawn(move || {
-            let result = (|| -> Result<(ScanStats, usize, bool)> {
+            let result = (|| -> Result<String> {
+                let mut targets = selected_roots;
+                for path in &mut targets {
+                    if !owners.contains(path) {
+                        *path = folders::checked_subfolder(path, &owners)?;
+                    }
+                }
                 let scan = scanner::scan_roots(
-                    &selected_roots,
+                    &targets,
                     &scan_filter,
                     &cancel,
                     |root, indexed_files, examined_entries, completed_roots| {
@@ -1078,24 +1057,29 @@ impl FileIndexerApp {
                     },
                 );
 
-                let db = IndexStore::new(db_path)?;
                 let total_files = scan.records.len();
-                let save_cancel = if scan.cancelled { None } else { Some(cancel.as_ref()) };
-                let (saved_files, partial) = db.replace_all(
-                    &scan.visited_roots,
-                    &scan.records,
-                    save_cancel,
-                    scan.cancelled,
-                    |saved_files| {
+                if !scan.visited_roots.is_empty() && !scan.cancelled {
+                    IndexStore::new(db_path)?.apply_scan(&scan, &owners, &cancel, |saved_files| {
                         let _ = sender.send(ScanMessage::Saving { saved_files, total_files });
-                    },
-                )?;
-                Ok((scan.stats, saved_files, partial))
+                    })?;
+                }
+                if scan.cancelled {
+                    anyhow::bail!("Scan cancelled");
+                }
+                let mut message = format!("Scan complete · {} matching files · {} skipped",
+                    format_number(scan.stats.indexed_files as i64), scan.stats.skipped_entries);
+                if !scan.offline.is_empty() {
+                    message.push_str(&format!(" · Unavailable, previous results kept: {}", scan.offline.join(", ")));
+                }
+                if !scan.unreadable.is_empty() {
+                    message.push_str(&format!(" · {} unreadable paths kept", scan.unreadable.len()));
+                }
+                Ok(message)
             })();
 
             match result {
-                Ok((stats, saved_files, partial)) => {
-                    let _ = sender.send(ScanMessage::Completed { stats, saved_files, partial });
+                Ok(message) => {
+                    let _ = sender.send(ScanMessage::Completed { message });
                 }
                 Err(err) => {
                     let _ = sender.send(ScanMessage::Failed {
@@ -1131,25 +1115,19 @@ impl FileIndexerApp {
                         scan_state.saving = Some((saved_files, total_files));
                         self.status = format!("Saving index: {saved_files} of {total_files} files");
                     }
-                    ScanMessage::Completed { stats, saved_files, partial } => {
+                    ScanMessage::Completed { message } => {
                         reload_index_stats = true;
-                        if partial {
-                            self.status = format!(
-                                "Warning: indexing cancelled. Partial index saved ({saved_files} files). Rebuild to finish."
-                            );
-                        } else {
-                            self.status = format!(
-                                "Scan complete: {} files indexed, {} skipped",
-                                stats.indexed_files, stats.skipped_entries
-                            );
-                            #[cfg(windows)]
-                            let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
-                        }
+                        self.folders.notice = message;
+                        #[cfg(windows)]
+                        let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
                         refresh_search = true;
                         clear_scan = true;
                     }
                     ScanMessage::Failed { message } => {
-                        self.status = format!("Scan failed: {message}");
+                        self.folders.notice = if scan_state.cancel.load(Ordering::Relaxed) {
+                            "Scan cancelled. The index is unchanged.".into()
+                        } else { format!("Scan failed: {message}") };
+                        self.status = self.folders.notice.clone();
                         clear_scan = true;
                     }
                 }
@@ -1165,14 +1143,15 @@ impl FileIndexerApp {
         }
 
         if refresh_search {
-            self.refresh_active_search();
+            self.refresh_folder_results();
+            self.status = self.folders.notice.clone();
         }
     }
 
     fn cancel_scan(&mut self) {
         if let Some(scan) = &self.scan_state {
             scan.cancel.store(true, Ordering::Relaxed);
-            self.status = "Cancelling scan and saving the partial index...".to_string();
+            self.status = "Cancelling scan...".to_string();
         }
     }
 
@@ -1200,7 +1179,7 @@ impl FileIndexerApp {
                 self.cancel_scan();
             }
             if cancelling {
-                ui.label("Cancelling and saving partial results...");
+                ui.label("Cancelling…");
             }
         }
     }
@@ -1218,6 +1197,7 @@ impl eframe::App for FileIndexerApp {
         }
 
         self.poll_scan();
+        self.poll_folder_input();
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
         let previous_tab = self.active_tab().id;
@@ -1672,181 +1652,7 @@ impl eframe::App for FileIndexerApp {
         }
         self.pump_card_preview_queue(ctx);
 
-        if self.drives_popup_open {
-            let mut popup_open = self.drives_popup_open;
-            egui::Window::new(LOCATIONS_LABEL)
-                .open(&mut popup_open)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(460.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(ctx.style().visuals.window_fill)
-                        .corner_radius(CornerRadius::same(12))
-                        .stroke(ctx.style().visuals.window_stroke)
-                        .inner_margin(egui::Margin::same(12)),
-                )
-                .show(ctx, |ui| {
-                    ui.scope(|ui| {
-                        ui.label(
-                            RichText::new(LOCATIONS_LABEL)
-                                .strong()
-                                .size(H2_SIZE),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Choose where to scan, then rebuild when needed.")
-                                .size(BODY_SIZE),
-                        );
-                        ui.add_space(8.0);
-
-                        let mut extensions_response = None;
-                        let mut min_size_response = None;
-                        if ui
-                            .checkbox(
-                                &mut self.index_all_extensions,
-                                "All extensions",
-                            )
-                            .changed()
-                        {
-                            self.commit_scan_filters();
-                        }
-                        ui.add_space(6.0);
-                        egui::Grid::new("drives_filter_grid")
-                            .num_columns(2)
-                            .spacing(egui::vec2(12.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Extensions")
-                                        .size(SMALL_SIZE),
-                                );
-                                extensions_response = Some(ui.add_enabled(
-                                    !self.index_all_extensions,
-                                    egui::TextEdit::singleline(&mut self.indexed_extensions_input)
-                                        .hint_text("mp4 jpg png webm ..."),
-                                ));
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Min size (bytes)")
-                                        .size(SMALL_SIZE),
-                                );
-                                min_size_response = Some(ui.add_sized(
-                                    [140.0, 24.0],
-                                    egui::TextEdit::singleline(
-                                        &mut self.min_index_size_bytes_input,
-                                    ),
-                                ));
-                                ui.end_row();
-                            });
-
-                        if let (Some(extensions_response), Some(min_size_response)) =
-                            (extensions_response, min_size_response)
-                        {
-                            let enter_pressed =
-                                ui.input(|input| input.key_pressed(egui::Key::Enter));
-                            let commit_requested = extensions_response.lost_focus()
-                                || min_size_response.lost_focus()
-                                || (enter_pressed
-                                    && (extensions_response.has_focus()
-                                        || min_size_response.has_focus()));
-                            if commit_requested {
-                                self.commit_scan_filters();
-                            }
-                        }
-
-                        ui.small(
-                            RichText::new("Space-separated multimedia extensions. Turn on 'All extensions' to index everything.")
-                                .size(SMALL_SIZE - 1.0),
-                        );
-                        ui.add_space(8.0);
-
-                        #[cfg(not(windows))]
-                        self.show_folder_input(ui);
-                        egui::ScrollArea::vertical()
-                            .max_height(if cfg!(windows) { 320.0 } else { 230.0 })
-                            .show(ui, |ui| {
-                                let available_roots = self.available_roots.clone();
-                                for root in &available_roots {
-                                    let root_info = self.root_scan_info.get(root);
-                                    let scan_label = scan_label_for_root(root_info);
-                                    let file_count_label = file_count_label_for_root(root_info);
-
-                                    egui::Frame::new()
-                                        .fill(ui.visuals().faint_bg_color)
-                                        .corner_radius(CornerRadius::same(10))
-                                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                        .inner_margin(egui::Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            let mut selected = self.config.selected_roots.contains(root);
-                                            if ui
-                                                .checkbox(
-                                                    &mut selected,
-                                                    root.as_str(),
-                                                )
-                                                .changed()
-                                            {
-                                                if selected {
-                                                    if !self.config.selected_roots.contains(root) {
-                                                        self.config.selected_roots.push(root.clone());
-                                                        self.config.selected_roots.sort();
-                                                    }
-                                                } else {
-                                                    self.config
-                                                        .selected_roots
-                                                        .retain(|value| value != root);
-                                                }
-                                                self.save_config();
-                                            }
-
-                                            ui.small(
-                                                RichText::new(scan_label.clone())
-                                                    .size(SMALL_SIZE),
-                                            );
-                                            ui.small(
-                                                RichText::new(file_count_label.clone())
-                                                    .size(SMALL_SIZE),
-                                            );
-                                        });
-                                    ui.add_space(6.0);
-                                }
-                            });
-
-                        ui.add_space(8.0);
-                        let button_label = if self.scan_state.is_some() {
-                            "Scanning..."
-                        } else if self.total_files > 0 {
-                            "Rebuild Index"
-                        } else {
-                            "Build Index"
-                        };
-                        if ui
-                            .add_enabled(
-                                self.scan_state.is_none(),
-                                egui::Button::new(
-                                    RichText::new(button_label)
-                                        .size(BODY_SIZE)
-                                        .strong(),
-                                )
-                                .min_size(egui::vec2(140.0, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            self.start_scan();
-                        }
-                        self.show_scan_progress(ui);
-                        if self.index_is_partial {
-                            ui.add_space(8.0);
-                            ui.colored_label(
-                                ui.visuals().warn_fg_color,
-                                "Warning: this index is partial. Rebuild the index to include all selected files.",
-                            );
-                        }
-                    });
-                });
-            self.drives_popup_open = popup_open;
-        }
+        self.show_folders(ctx);
 
         if self.options_popup_open {
             let mut popup_open = self.options_popup_open;
@@ -2261,16 +2067,6 @@ fn map_root_scan_info(items: Vec<RootScanInfo>) -> HashMap<String, RootScanInfo>
         .into_iter()
         .map(|item| (item.root_path.clone(), item))
         .collect()
-}
-
-fn scan_label_for_root(info: Option<&RootScanInfo>) -> String {
-    info.map(|value| format!("Last scan: {}", format_unix_secs(value.last_scan_unix_secs)))
-        .unwrap_or_else(|| "Last scan: Never".to_string())
-}
-
-fn file_count_label_for_root(info: Option<&RootScanInfo>) -> String {
-    info.map(|value| format!("Indexed files: {}", format_number(value.file_count)))
-        .unwrap_or_else(|| "Indexed files: 0".to_string())
 }
 
 fn draw_card_preview(
