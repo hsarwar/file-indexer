@@ -89,6 +89,12 @@ pub fn app_data_dir() -> Result<PathBuf> {
     Ok(base.join("file-indexer"))
 }
 
+#[cfg(not(windows))]
+pub fn storage_dir() -> Result<PathBuf> {
+    app_data_dir()
+}
+
+#[cfg(windows)]
 pub fn storage_dir() -> Result<PathBuf> {
     let exe_dir = std::env::current_exe()
         .context("failed to resolve executable path")?
@@ -111,6 +117,17 @@ pub fn database_path() -> Result<PathBuf> {
     Ok(storage_dir()?.join("index.sqlite3"))
 }
 
+#[cfg(not(windows))]
+pub fn available_roots() -> Vec<String> {
+    dirs::home_dir()
+        .and_then(|home| home.canonicalize().ok())
+        .filter(|home| home.parent().is_some())
+        .and_then(|home| home.into_os_string().into_string().ok())
+        .into_iter()
+        .collect()
+}
+
+#[cfg(windows)]
 pub fn available_roots() -> Vec<String> {
     let mut roots = Vec::new();
     for letter in b'A'..=b'Z' {
@@ -126,6 +143,7 @@ pub fn default_indexed_extensions() -> String {
     DEFAULT_MEDIA_EXTENSIONS.join(" ")
 }
 
+#[cfg(windows)]
 fn is_writable_directory(path: &Path) -> bool {
     if fs::create_dir_all(path).is_err() {
         return false;

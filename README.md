@@ -1,6 +1,6 @@
 # File Indexer
 
-File Indexer is a vibe coded Windows desktop app for indexing your drives and finding files quickly by name or folder path. It is built for large local file collections where manual folder browsing is slow.
+File Indexer is a Windows and Ubuntu desktop app for finding files quickly by name or folder path. It is built for large local file collections where manual folder browsing is slow.
 
 ## Why Use It
 
@@ -15,8 +15,8 @@ File Indexer is a vibe coded Windows desktop app for indexing your drives and fi
 - Fast local filename indexing
 - Boolean filename search
 - Folder-path search
-- Inline Windows thumbnails on search result cards
-- FFmpeg preview panel for selected images and videos
+- Inline thumbnails on search result cards
+- Built-in image previews and optional FFmpeg video previews
 - Result-card navigation with `Up` / `Down`
 - M3U export for current search results
 - Windows executable icon embedded into the app
@@ -32,7 +32,42 @@ Search matches against filename and folder path.
 
 `&&` acts as AND. `||` acts as OR.
 
-## Build
+## Video previews
+
+Indexing, search, favorites, playlist export and image previews work without FFmpeg or FFprobe. Install the optional tools for full video support. Restart File Indexer after installing them.
+
+**Options → Max images** sets an upper limit from 1 to 60. The default is 10. Existing saved counts are retained. The old interval setting is ignored. File Indexer samples the midpoint of each equal section of the video. For ten images that is 5%, 15%, …, 95%. Short clips use fewer sections. If duration is unavailable, the app tries a single preview near the beginning.
+
+Visible result cards first use a native Windows thumbnail when available, then try embedded cover art and finally a video frame. The preview panel uses one FFmpeg process per batch of up to ten uncached frames. Each timestamp uses a separate input seek. Frames appear in order as they become available. Failed or dark frames may require an extra process for a retry. Long sections favor a fast seek to a nearby keyframe. Very dark or repeated keyframes trigger a more precise seek. Sections with no visible image can be skipped.
+
+Scrolling past a card or changing the selection cancels pending video work. File Indexer caches metadata, artwork and individual completed frames so returning to a video can reuse partial results. Use **Options** to clear the cache.
+
+## Ubuntu Desktop
+
+The amd64 package targets Ubuntu 22.04 or newer on Intel and AMD PCs. From the folder containing the downloaded package, run
+
+```sh
+sudo apt install ./file-indexer_0.1.12-1_amd64.deb
+file-indexer --version
+file-indexer
+```
+
+You can also launch **File Indexer** from Applications. In **Folders**, your home directory is selected by default. To scan just one directory, deselect home, enter an absolute path such as `/mnt/media`, click **Add folder**, then **Build Index**. The default filters select media files of at least 8192 bytes. To include all files, check **All extensions** and set the minimum size to 0.
+
+The Ubuntu package recommends `ffmpeg`. To omit recommended packages, use `sudo apt install --no-install-recommends ./file-indexer_0.1.12-1_amd64.deb`. The app uses `xdg-open` to open files and folders. Install `ffmpeg` for video thumbnails, duration and previews. The database defaults to `~/.local/share/file-indexer/index.sqlite3` and previews to `~/.cache/file-indexer/file_indexer_previews`. Playlists go into `file-indexer-exports` in Downloads or your home directory.
+
+### Build from source on Ubuntu
+
+With a recent stable Rust toolchain that supports edition 2024, run
+
+```sh
+sudo apt install build-essential pkg-config libgl1 libegl1 libxkbcommon-x11-0 libxi6 libxcursor1 libxrandr2 libwayland-client0 xdg-utils
+cargo test --locked
+cargo build --release --locked
+./target/release/file-indexer
+```
+
+## Windows build
 
 Debug build:
 
@@ -63,19 +98,19 @@ Or launch the built executable directly.
 
 The app expects a minimum window resolution of `1280x800`. It is designed to start large on launch so the result cards and controls do not overlap.
 
-Use the Light, Dark, or System buttons in the top bar to select egui's built-in theme. System follows the Windows theme preference.
+The version, indexed count, and last scan appear under File Indexer. Double-click a search tab to add it to Favorites or remove it. A star in the top-left corner of a tab marks a saved search. Use Favorites to reopen a saved search. The sun, moon, and monitor buttons select Light, Dark, and System themes. System follows the desktop theme preference where supported.
 
-## FFmpeg Preview
+## Windows FFmpeg Preview
 
-For FFmpeg video previews, place `ffmpeg.exe` next to the app in one of these locations:
+For video previews, put `ffmpeg.exe` and `ffprobe.exe` in one of these locations.
 
 - same folder as the executable
 - `tools\ffmpeg\ffmpeg.exe`
 - `ffmpeg\ffmpeg.exe`
 
-If FFmpeg is not found there, the app will also try `PATH`.
+The app also checks `PATH` for each tool.
 
-Detailed video preview frames are cached in `.tmp\file_indexer_previews` next to the executable and reused across launches. A changed video file or different preview settings gets a fresh extraction. Frames are scaled to at most 320 pixels wide and saved as compressed JPEGs.
+Detailed video preview frames are cached in `.tmp\file_indexer_previews` next to the executable and reused across launches. Cache keys include the path, size, modification time and requested sampling position. Frames are saved as JPEGs up to 440 pixels on the long side.
 
 The top bar shows combined storage usage. Options shows the exact database and preview cache paths, their sizes, and controls to clear either one. Clearing index data keeps app settings and favorites.
 
@@ -84,4 +119,4 @@ The top bar shows combined storage usage. Options shows the exact database and p
 - Rust
 - `eframe` / `egui`
 - SQLite via `rusqlite`
-- Windows shell APIs
+- Windows shell APIs or Linux desktop utilities

@@ -1,28 +1,31 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod config;
+mod header;
+use header::{HeaderIcons, Icon};
 mod index;
 mod scanner;
+mod video;
+#[cfg(not(windows))]
+mod linux;
+#[cfg(not(windows))]
+use linux::*;
 
 use std::{
-    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
-    env, ffi::c_void, fs,
-    hash::{Hash, Hasher},
-    io::{Cursor, Read},
-    mem::size_of,
+    collections::{HashMap, VecDeque},
+    env, fs,
     path::{Path, PathBuf},
-    os::windows::process::CommandExt,
-    os::windows::ffi::OsStrExt,
-    process::{self, Command},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::process::Command;
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use config::{
@@ -30,11 +33,14 @@ use config::{
     database_path, default_indexed_extensions,
 };
 use eframe::egui::{self, CornerRadius, RichText, Vec2};
-use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader};
+use image::{DynamicImage, GenericImageView, ImageReader};
 use walkdir::WalkDir;
 use index::{
     FfmpegPreviewSettings, IndexStore, PreviewExtensionSettings, RootScanInfo, SearchResult,
 };
+#[cfg(windows)]
+use std::{ffi::c_void, mem::size_of, os::windows::ffi::OsStrExt};
+#[cfg(windows)]
 use windows::{
     core::{GUID, PCWSTR},
     Win32::{
@@ -69,223 +75,29 @@ const MIN_WINDOW_WIDTH: f32 = 1280.0;
 const MIN_WINDOW_HEIGHT: f32 = 800.0;
 const DEFAULT_WINDOW_WIDTH: f32 = 1440.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
-const DEFAULT_FFMPEG_PREVIEW_FRAME_COUNT: usize = 15;
-const DEFAULT_FFMPEG_PREVIEW_INTERVAL_SECONDS: u32 = 120;
+const DEFAULT_FFMPEG_PREVIEW_FRAME_COUNT: usize = 10;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-static NEXT_PREVIEW_JOB_ID: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 const PKEY_MEDIA_DURATION: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x64440490_4c8b_11d1_8b70_080036b11a03),
     pid: 3,
 };
+const LOCATIONS_LABEL: &str = if cfg!(windows) { "Drives" } else { "Folders" };
 const CARD_PREVIEW_WIDTH: f32 = 220.0;
 const CARD_PREVIEW_HEIGHT: f32 = 124.0;
 const RESULT_CARD_ROW_HEIGHT: f32 = 168.0;
 const MAX_CONCURRENT_CARD_PREVIEW_LOADS: usize = 2;
 const MAX_CARD_PREVIEW_UPLOADS_PER_FRAME: usize = 1;
 
-fn set_icon_pixel(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    x: usize,
-    y: usize,
-    color: [u8; 4],
-) {
-    if x >= width || y >= height {
-        return;
-    }
-    let idx = (y * width + x) * 4;
-    rgba[idx..idx + 4].copy_from_slice(&color);
-}
-
-fn fill_icon_rect(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-    color: [u8; 4],
-) {
-    for y in y0.min(height)..y1.min(height) {
-        for x in x0.min(width)..x1.min(width) {
-            set_icon_pixel(rgba, width, height, x, y, color);
-        }
-    }
-}
-
-fn fill_icon_circle(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    cx: i32,
-    cy: i32,
-    radius: i32,
-    color: [u8; 4],
-) {
-    let r2 = radius * radius;
-    for y in (cy - radius).max(0)..=(cy + radius).min(height as i32 - 1) {
-        for x in (cx - radius).max(0)..=(cx + radius).min(width as i32 - 1) {
-            let dx = x - cx;
-            let dy = y - cy;
-            if dx * dx + dy * dy <= r2 {
-                set_icon_pixel(rgba, width, height, x as usize, y as usize, color);
-            }
-        }
-    }
-}
-
-fn fill_icon_ring(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    cx: i32,
-    cy: i32,
-    outer_radius: i32,
-    inner_radius: i32,
-    color: [u8; 4],
-) {
-    let outer2 = outer_radius * outer_radius;
-    let inner2 = inner_radius * inner_radius;
-    for y in (cy - outer_radius).max(0)..=(cy + outer_radius).min(height as i32 - 1) {
-        for x in (cx - outer_radius).max(0)..=(cx + outer_radius).min(width as i32 - 1) {
-            let dx = x - cx;
-            let dy = y - cy;
-            let dist2 = dx * dx + dy * dy;
-            if dist2 <= outer2 && dist2 >= inner2 {
-                set_icon_pixel(rgba, width, height, x as usize, y as usize, color);
-            }
-        }
-    }
-}
-
-fn draw_icon_handle(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    x: usize,
-    y: usize,
-    length: usize,
-    thickness: usize,
-    color: [u8; 4],
-) {
-    for offset in 0..length {
-        fill_icon_rect(
-            rgba,
-            width,
-            height,
-            x + offset,
-            y + offset,
-            x + offset + thickness,
-            y + offset + thickness,
-            color,
-        );
-    }
-}
-
-fn app_icon_rgba(width: usize, height: usize) -> Vec<u8> {
-    let mut rgba = vec![0_u8; width * height * 4];
-
-    let folder = [224, 174, 84, 255];
-    let folder_top = [244, 200, 111, 255];
-    let folder_shade = [196, 145, 59, 255];
-    let glass = [111, 184, 236, 255];
-    let glass_center = [226, 244, 255, 255];
-    let outline = [86, 112, 133, 255];
-    let handle = [111, 184, 236, 255];
-
-    let px = |v: f32, axis: usize| ((v * axis as f32).round() as usize).min(axis);
-
-    fill_icon_rect(
-        &mut rgba,
-        width,
-        height,
-        px(0.18, width),
-        px(0.22, height),
-        px(0.44, width),
-        px(0.33, height),
-        folder_top,
-    );
-    fill_icon_rect(
-        &mut rgba,
-        width,
-        height,
-        px(0.15, width),
-        px(0.29, height),
-        px(0.69, width),
-        px(0.57, height),
-        folder,
-    );
-    fill_icon_rect(
-        &mut rgba,
-        width,
-        height,
-        px(0.15, width),
-        px(0.51, height),
-        px(0.69, width),
-        px(0.57, height),
-        folder_shade,
-    );
-    fill_icon_rect(
-        &mut rgba,
-        width,
-        height,
-        px(0.15, width),
-        px(0.28, height),
-        px(0.69, width),
-        px(0.38, height),
-        outline,
-    );
-
-    let cx = px(0.60, width) as i32;
-    let cy = px(0.52, height) as i32;
-    let outer = px(0.14, width.min(height)) as i32;
-    let inner = px(0.08, width.min(height)) as i32;
-    fill_icon_ring(&mut rgba, width, height, cx, cy, outer, inner, glass);
-    fill_icon_circle(&mut rgba, width, height, cx, cy, inner - 1, glass_center);
-    draw_icon_handle(
-        &mut rgba,
-        width,
-        height,
-        px(0.66, width),
-        px(0.58, height),
-        px(0.13, width),
-        px(0.05, width.max(height)).max(2),
-        handle,
-    );
-
-    rgba
-}
-
-fn app_icon() -> egui::IconData {
-    const APP_ICON_ICO: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/assets/icons/app.ico"
-    ));
-
-    if let Ok(image) = image::load_from_memory_with_format(APP_ICON_ICO, ImageFormat::Ico) {
-        let rgba = image.to_rgba8();
-        let (width, height) = rgba.dimensions();
-        return egui::IconData {
-            rgba: rgba.into_raw(),
-            width,
-            height,
-        };
-    }
-
-    let width = 128;
-    let height = 128;
-    egui::IconData {
-        rgba: app_icon_rgba(width, height),
-        width: width as u32,
-        height: height as u32,
-    }
-}
-
 fn main() -> Result<()> {
+    const TITLE: &str = concat!("File Indexer ", env!("CARGO_PKG_VERSION"));
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("{TITLE}");
+        return Ok(());
+    }
     let viewport = egui::ViewportBuilder::default()
-        .with_icon(app_icon())
+        .with_icon(header::window_icon()?)
         .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
         .with_inner_size([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
 
@@ -302,11 +114,17 @@ fn main() -> Result<()> {
 }
 
 struct FileIndexerApp {
+    icons: HeaderIcons,
     config: AppConfig,
     available_roots: Vec<String>,
+    #[cfg(not(windows))]
+    folder_input: String,
+    #[cfg(not(windows))]
+    folder_error: Option<String>,
     tabs: Vec<SearchTab>,
     active_tab: usize,
     next_tab_id: usize,
+    last_tab_click: Option<(usize, f64)>,
     db: IndexStore,
     db_path: PathBuf,
     storage_usage: StorageUsage,
@@ -328,7 +146,6 @@ struct FileIndexerApp {
     options_popup_open: bool,
     ffmpeg_preview_settings: FfmpegPreviewSettings,
     ffmpeg_thumbnail_count_input: String,
-    ffmpeg_interval_seconds_input: String,
     preview_extension_settings: PreviewExtensionSettings,
     preview_image_extensions_input: String,
     preview_video_extensions_input: String,
@@ -340,7 +157,6 @@ struct FileIndexerApp {
     startup_maximize_delay_frames: u8,
     selected_preview: SelectedPreviewState,
     card_previews: CardPreviewState,
-    card_durations: CardDurationState,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -380,33 +196,28 @@ struct PreviewTexture {
     texture: egui::TextureHandle,
 }
 
-struct PreviewFrameBytes {
-    bytes: Vec<u8>,
-}
-
-struct PreviewLoadResult {
-    path: String,
-    frames: Vec<PreviewFrameBytes>,
-    error: Option<String>,
+enum PreviewEvent {
+    Frame(CardPreviewPixels),
+    Finished(Option<String>),
 }
 
 #[derive(Default)]
 struct SelectedPreviewState {
     selected_path: Option<String>,
     selected_extension: String,
-    rendered_path: Option<String>,
     textures: Vec<PreviewTexture>,
     error: Option<String>,
     loading: bool,
-    receiver: Option<Receiver<PreviewLoadResult>>,
+    receiver: Option<Receiver<PreviewEvent>>,
     cancel: Option<Arc<AtomicBool>>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
 struct CardPreviewLoadResult {
     path: String,
-    pixels: Option<CardPreviewPixels>,
-    error: Option<String>,
+    pixels: Result<CardPreviewPixels>,
+    cancel: Arc<AtomicBool>,
+    duration_seconds: Option<u64>,
 }
 
 struct CardPreviewPixels {
@@ -419,35 +230,19 @@ struct CardPreviewEntry {
     texture: Option<egui::TextureHandle>,
     error: Option<String>,
     loading: bool,
-    queued: bool,
+    visible: bool,
+    ready: Option<Instant>,
+    duration_seconds: Option<u64>,
+    cancel: Arc<AtomicBool>,
 }
 
 struct CardPreviewState {
+    workers: Vec<thread::JoinHandle<()>>,
     entries: HashMap<String, CardPreviewEntry>,
     pending_paths: VecDeque<(String, String)>,
     in_flight: usize,
     sender: Sender<CardPreviewLoadResult>,
     receiver: Receiver<CardPreviewLoadResult>,
-}
-
-struct CardDurationLoadResult {
-    path: String,
-    duration_seconds: Option<u64>,
-}
-
-#[derive(Default)]
-struct CardDurationEntry {
-    duration_seconds: Option<u64>,
-    loading: bool,
-    queued: bool,
-}
-
-struct CardDurationState {
-    entries: HashMap<String, CardDurationEntry>,
-    pending_paths: VecDeque<String>,
-    in_flight: usize,
-    sender: Sender<CardDurationLoadResult>,
-    receiver: Receiver<CardDurationLoadResult>,
 }
 
 enum ScanMessage {
@@ -478,11 +273,16 @@ impl FileIndexerApp {
         let db = IndexStore::new(db_path.clone())?;
         let (storage_usage_sender, storage_usage_receiver) = mpsc::channel();
         let config = db.load_app_config(legacy_config.as_ref())?;
+        let mut roots = available_roots();
+        for root in &config.selected_roots {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
         let ffmpeg_preview_settings = db
             .load_ffmpeg_preview_settings()
             .unwrap_or(FfmpegPreviewSettings {
                 thumbnail_count: DEFAULT_FFMPEG_PREVIEW_FRAME_COUNT,
-                interval_seconds: DEFAULT_FFMPEG_PREVIEW_INTERVAL_SECONDS,
             });
         let preview_extension_settings = db
             .load_preview_extension_settings()
@@ -498,14 +298,19 @@ impl FileIndexerApp {
         let last_scan_label = format_last_scan(db.last_scan_unix_secs().ok().flatten());
         let root_scan_info = map_root_scan_info(db.root_scan_info().unwrap_or_default());
         let (card_preview_sender, card_preview_receiver) = mpsc::channel();
-        let (card_duration_sender, card_duration_receiver) = mpsc::channel();
 
         Ok(Self {
+            icons: HeaderIcons::load(&cc.egui_ctx)?,
             config,
-            available_roots: available_roots(),
+            available_roots: roots,
+            #[cfg(not(windows))]
+            folder_input: String::new(),
+            #[cfg(not(windows))]
+            folder_error: None,
             tabs: vec![SearchTab::new(1)],
             active_tab: 0,
             next_tab_id: 2,
+            last_tab_click: None,
             db,
             db_path,
             storage_usage: StorageUsage::default(),
@@ -526,7 +331,6 @@ impl FileIndexerApp {
             drives_popup_open: false,
             options_popup_open: false,
             ffmpeg_thumbnail_count_input: ffmpeg_preview_settings.thumbnail_count.to_string(),
-            ffmpeg_interval_seconds_input: ffmpeg_preview_settings.interval_seconds.to_string(),
             preview_image_extensions_input: preview_extension_settings.image_extensions.clone(),
             preview_video_extensions_input: preview_extension_settings.video_extensions.clone(),
             preview_image_extensions: parse_extension_filter(
@@ -543,18 +347,12 @@ impl FileIndexerApp {
             startup_maximize_delay_frames: 8,
             selected_preview: SelectedPreviewState::default(),
             card_previews: CardPreviewState {
+                workers: Vec::new(),
                 entries: HashMap::new(),
                 pending_paths: VecDeque::new(),
                 in_flight: 0,
                 sender: card_preview_sender,
                 receiver: card_preview_receiver,
-            },
-            card_durations: CardDurationState {
-                entries: HashMap::new(),
-                pending_paths: VecDeque::new(),
-                in_flight: 0,
-                sender: card_duration_sender,
-                receiver: card_duration_receiver,
             },
         })
     }
@@ -596,60 +394,56 @@ impl FileIndexerApp {
     }
 
     fn set_preview_target(&mut self, ctx: &egui::Context, result: &SearchResult) {
-        if self.selected_preview.selected_path.as_deref() == Some(result.full_path.as_str()) {
+        if self.selected_preview.selected_path.as_deref() == Some(&result.full_path) {
             return;
         }
-
-        if let Some(cancel) = self.selected_preview.cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.reap_selected_preview_workers();
-        self.selected_preview.selected_path = Some(result.full_path.clone());
-        self.selected_preview.selected_extension = result.extension.to_lowercase();
-        self.selected_preview.rendered_path = None;
-        self.selected_preview.textures.clear();
-        self.selected_preview.error = None;
-        self.selected_preview.loading = true;
-
-        let (sender, receiver) = mpsc::channel();
-        self.selected_preview.receiver = Some(receiver);
+        self.cancel_selection();
         let path = result.full_path.clone();
         let extension = result.extension.to_lowercase();
-        let ffmpeg_preview_settings = self.ffmpeg_preview_settings;
-        let preview_image_extensions = self.preview_image_extensions.clone();
-        let preview_video_extensions = self.preview_video_extensions.clone();
-        let repaint_ctx = ctx.clone();
+        let image = self.is_image_extension(&extension);
+        let video = self.is_video_extension(&extension);
+        let max = self.ffmpeg_preview_settings.thumbnail_count;
+        let (sender, receiver) = mpsc::sync_channel(2);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.selected_preview.cancel = Some(cancel.clone());
-        let worker = thread::spawn(move || {
-            let preview_started_at = Instant::now();
-            log_preview_timing(&path, "preview worker start", preview_started_at.elapsed());
-            let message = match load_selected_preview_bytes(
-                &path,
-                &extension,
-                &preview_image_extensions,
-                &preview_video_extensions,
-                ffmpeg_preview_settings,
-                &cancel,
-            ) {
-                Ok(frames) => PreviewLoadResult {
-                    path: path.clone(),
-                    frames,
-                    error: None,
-                },
-                Err(err) => PreviewLoadResult {
-                    path: path.clone(),
-                    frames: Vec::new(),
-                    error: Some(err.to_string()),
-                },
+        let state = &mut self.selected_preview;
+        state.selected_path = Some(path.clone());
+        state.selected_extension = extension.clone();
+        state.loading = true;
+        state.receiver = Some(receiver);
+        state.cancel = Some(cancel.clone());
+        let repaint = ctx.clone();
+        state.workers.push(thread::spawn(move || {
+            let send = |event| -> Result<()> {
+                ensure_preview_active(&cancel)?;
+                sender.send(event).map_err(|_| anyhow::anyhow!("Selection changed"))?;
+                repaint.request_repaint();
+                Ok(())
             };
-            log_preview_timing(&path, "preview worker complete", preview_started_at.elapsed());
-            if !cancel.load(Ordering::Relaxed) {
-                let _ = sender.send(message);
-                repaint_ctx.request_repaint();
-            }
-        });
-        self.selected_preview.workers.push(worker);
+            let emit = |pixels| send(PreviewEvent::Frame(pixels));
+            let result = if image {
+                render_image_preview(&path).and_then(emit)
+            } else if video {
+                // Let rapid keyboard navigation settle before opening a file.
+                thread::sleep(Duration::from_millis(120));
+                video::selected(&path, max, &cancel, emit)
+            } else {
+                Err(anyhow::anyhow!("Unsupported preview type"))
+            };
+            let _ = send(PreviewEvent::Finished(result.err().map(|e| e.to_string())));
+        }));
+    }
+
+    fn cancel_selection(&mut self) {
+        let state = &mut self.selected_preview;
+        if let Some(cancel) = state.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        state.receiver = None;
+        state.loading = false;
+        state.selected_path = None;
+        state.selected_extension.clear();
+        state.error = None;
+        state.textures.clear();
     }
 
     fn reap_selected_preview_workers(&mut self) {
@@ -665,16 +459,10 @@ impl FileIndexerApp {
     }
 
     fn stop_selected_preview_workers(&mut self) {
-        if let Some(cancel) = self.selected_preview.cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        self.cancel_selection();
         for worker in self.selected_preview.workers.drain(..) {
             let _ = worker.join();
         }
-        self.selected_preview.receiver = None;
-        self.selected_preview.loading = false;
-        self.selected_preview.selected_path = None;
-        self.selected_preview.textures.clear();
     }
 
     fn refresh_storage_usage(&mut self) {
@@ -697,7 +485,8 @@ impl FileIndexerApp {
     }
 
     fn clear_preview_cache(&mut self) {
-        self.stop_selected_preview_workers();
+        self.cancel_selection();
+        self.clear_card_previews();
         match fs::remove_dir_all(preview_cache_root()) {
             Ok(()) => {
                 self.storage_usage.preview_bytes = 0;
@@ -728,7 +517,7 @@ impl FileIndexerApp {
                     tab.total_matches = 0;
                     tab.page = 0;
                 }
-                self.stop_selected_preview_workers();
+                self.cancel_selection();
                 self.clear_card_previews();
                 self.status = "Index cleared; settings and favorites retained".to_string();
                 self.storage_usage.database_bytes = fs::metadata(&self.db_path)
@@ -762,250 +551,129 @@ impl FileIndexerApp {
             score: 0,
         };
 
-        self.selected_preview.selected_path = None;
+        self.cancel_selection();
         self.set_preview_target(ctx, &preview_result);
     }
 
     fn poll_selected_preview_loaded(&mut self, ctx: &egui::Context) {
-        let Some(receiver) = self.selected_preview.receiver.as_ref() else {
-            return;
-        };
-        let Ok(result) = receiver.try_recv() else {
-            return;
-        };
-
-        self.selected_preview.receiver = None;
-        self.selected_preview.loading = false;
-
-        if self.selected_preview.selected_path.as_deref() != Some(result.path.as_str()) {
-            return;
-        }
-
-        self.selected_preview.textures.clear();
-        self.selected_preview.error = result.error;
-        self.selected_preview.rendered_path = Some(result.path.clone());
-
-        if self.selected_preview.error.is_none() {
-            let texture_started_at = Instant::now();
-            log_preview_timing(
-                &result.path,
-                "texture upload start",
-                texture_started_at.elapsed(),
-            );
-            for (index, frame) in result.frames.iter().enumerate() {
-                match load_preview_texture(
-                    ctx,
-                    &format!("preview://{}/{}", result.path, index),
-                    &frame.bytes,
-                ) {
-                    Ok(texture) => self
-                        .selected_preview
-                        .textures
-                        .push(PreviewTexture { texture }),
-                    Err(err) => {
-                        self.selected_preview.error = Some(err.to_string());
-                        self.selected_preview.textures.clear();
-                        break;
-                    }
-                }
+        let state = &mut self.selected_preview;
+        let Some(receiver) = &state.receiver else { return };
+        match receiver.try_recv() {
+            Ok(PreviewEvent::Frame(pixels)) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(pixels.size, &pixels.rgba);
+                let texture = ctx.load_texture("preview", image, Default::default());
+                state.textures.push(PreviewTexture { texture });
+                ctx.request_repaint();
             }
-            log_preview_timing(
-                &result.path,
-                "texture upload complete",
-                texture_started_at.elapsed(),
-            );
+            Ok(PreviewEvent::Finished(error)) => {
+                state.loading = false;
+                state.receiver = None;
+                state.error = error;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                state.loading = false;
+                state.receiver = None;
+                state.error = Some("Preview unavailable".into());
+            }
         }
     }
 
     fn poll_card_previews_loaded(&mut self, ctx: &egui::Context) {
-        let mut processed = 0;
-        while processed < MAX_CARD_PREVIEW_UPLOADS_PER_FRAME {
-            let Ok(result) = self.card_previews.receiver.try_recv() else {
-                break;
-            };
-            self.card_previews.in_flight = self.card_previews.in_flight.saturating_sub(1);
-            let entry = self
-                .card_previews
-                .entries
-                .entry(result.path.clone())
-                .or_default();
+        let cards = &mut self.card_previews;
+        for _ in 0..MAX_CARD_PREVIEW_UPLOADS_PER_FRAME {
+            let Ok(result) = cards.receiver.try_recv() else { break };
+            cards.in_flight = cards.in_flight.saturating_sub(1);
+            ctx.request_repaint();
+            if result.cancel.load(Ordering::Relaxed) { continue; }
+            let Some(entry) = cards.entries.get_mut(&result.path) else { continue };
             entry.loading = false;
-            entry.error = result.error;
-            entry.texture = None;
-
-            if entry.error.is_none() {
-                if let Some(pixels) = result.pixels {
-                    let color_image =
-                        egui::ColorImage::from_rgba_unmultiplied(pixels.size, &pixels.rgba);
-                    entry.texture = Some(ctx.load_texture(
-                        format!("card-preview://{}", result.path),
-                        color_image,
-                        Default::default(),
-                    ));
-                }
-            }
-            processed += 1;
-        }
-
-        self.pump_card_preview_queue(ctx);
-    }
-
-    fn poll_card_durations_loaded(&mut self, ctx: &egui::Context) {
-        while let Ok(result) = self.card_durations.receiver.try_recv() {
-            self.card_durations.in_flight = self.card_durations.in_flight.saturating_sub(1);
-            let entry = self
-                .card_durations
-                .entries
-                .entry(result.path)
-                .or_default();
-            entry.loading = false;
-            entry.queued = false;
             entry.duration_seconds = result.duration_seconds;
+            match result.pixels {
+                Ok(pixels) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(pixels.size, &pixels.rgba);
+                    entry.texture = Some(ctx.load_texture("card-preview", image, Default::default()));
+                }
+                Err(err) => entry.error = Some(err.to_string()),
+            }
         }
-
-        self.pump_card_duration_queue(ctx);
+        for entry in cards.entries.values_mut() {
+            entry.visible = false;
+        }
     }
 
-    fn ensure_card_preview_requested(&mut self, ctx: &egui::Context, result: &SearchResult) {
-        if !self.supports_preview(&result.extension) {
+    fn ensure_card_preview_requested(&mut self, result: &SearchResult) {
+        let image = self.is_image_extension(&result.extension);
+        let cards = &mut self.card_previews;
+        if let Some(entry) = cards.entries.get_mut(&result.full_path) {
+            entry.visible = true;
             return;
         }
-
-        let path = result.full_path.clone();
-        if self
-            .card_previews
-            .entries
-            .get(&path)
-            .is_some_and(|entry| entry.loading || entry.texture.is_some() || entry.error.is_some())
-        {
-            return;
-        }
-
-        self.card_previews.entries.insert(
-            path.clone(),
-            CardPreviewEntry {
-                texture: None,
-                error: None,
-                loading: false,
-                queued: true,
-            },
-        );
-
-        self.card_previews
-            .pending_paths
-            .push_back((path, result.extension.to_lowercase()));
-        self.pump_card_preview_queue(ctx);
+        let delay = if image { Duration::ZERO } else { Duration::from_millis(85) };
+        cards.entries.insert(result.full_path.clone(), CardPreviewEntry {
+            visible: true,
+            ready: Some(Instant::now() + delay),
+            loading: true,
+            ..Default::default()
+        });
+        cards.pending_paths.push_back((result.full_path.clone(), result.extension.to_lowercase()));
     }
 
-    fn ensure_card_duration_requested(&mut self, ctx: &egui::Context, result: &SearchResult) {
-        if !self.is_video_extension(&result.extension) {
-            return;
-        }
-
-        let path = result.full_path.clone();
-        if self
-            .card_durations
-            .entries
-            .get(&path)
-            .is_some_and(|entry| entry.loading || entry.queued || entry.duration_seconds.is_some())
-        {
-            return;
-        }
-
-        self.card_durations.entries.insert(
-            path.clone(),
-            CardDurationEntry {
-                duration_seconds: None,
-                loading: false,
-                queued: true,
-            },
-        );
-        self.card_durations.pending_paths.push_back(path);
-        self.pump_card_duration_queue(ctx);
-    }
-
+    // Called after show_rows has marked the current viewport. Old jobs still
+    // count towards the limit until they report back, even across searches.
     fn pump_card_preview_queue(&mut self, ctx: &egui::Context) {
-        while self.card_previews.in_flight < MAX_CONCURRENT_CARD_PREVIEW_LOADS {
-            let Some((path, extension)) = self.card_previews.pending_paths.pop_front() else {
-                break;
-            };
-
-            let Some(entry) = self.card_previews.entries.get_mut(&path) else {
-                continue;
-            };
-            if !entry.queued {
-                continue;
+        let cards = &mut self.card_previews;
+        let trim = cards.entries.len() > 64;
+        cards.entries.retain(|_, entry| {
+            if !entry.visible && (entry.loading || trim) {
+                entry.cancel.store(true, Ordering::Relaxed);
+                return false;
             }
-
-            entry.queued = false;
-            entry.loading = true;
-            let sender = self.card_previews.sender.clone();
-            let preview_image_extensions = self.preview_image_extensions.clone();
-            let preview_video_extensions = self.preview_video_extensions.clone();
-            let repaint_ctx = ctx.clone();
-            self.card_previews.in_flight += 1;
-            thread::spawn(move || {
-                let message = match load_card_preview_pixels(
-                    &path,
-                    &extension,
-                    &preview_image_extensions,
-                    &preview_video_extensions,
-                ) {
-                    Ok(pixels) => CardPreviewLoadResult {
-                        path: path.clone(),
-                        pixels: Some(pixels),
-                        error: None,
-                    },
-                    Err(err) => CardPreviewLoadResult {
-                        path: path.clone(),
-                        pixels: None,
-                        error: Some(err.to_string()),
-                    },
+            true
+        });
+        cards.pending_paths.retain(|(path, _)| cards.entries.contains_key(path));
+        let max = self.ffmpeg_preview_settings.thumbnail_count;
+        while cards.in_flight < MAX_CONCURRENT_CARD_PREVIEW_LOADS {
+            let Some((path, extension)) = cards.pending_paths.front() else { break };
+            let entry = &cards.entries[path];
+            if let Some(wait) = entry.ready.and_then(|at| at.checked_duration_since(Instant::now())) {
+                ctx.request_repaint_after(wait);
+                break;
+            }
+            let image = self.preview_image_extensions.contains(extension);
+            let cancel = entry.cancel.clone();
+            let (path, extension) = cards.pending_paths.pop_front().unwrap();
+            let sender = cards.sender.clone();
+            let repaint = ctx.clone();
+            cards.in_flight += 1;
+            cards.workers.retain(|worker| !worker.is_finished());
+            cards.workers.push(thread::spawn(move || {
+                let mut duration_seconds = None;
+                let pixels = if cancel.load(Ordering::Relaxed) {
+                    Err(anyhow::anyhow!("preview cancelled"))
+                } else if image {
+                    render_image_preview_pixels(&path, &extension)
+                } else {
+                    video::card(&path, max, &cancel, &mut duration_seconds)
                 };
-                let _ = sender.send(message);
-                repaint_ctx.request_repaint();
-            });
-        }
-    }
-
-    fn pump_card_duration_queue(&mut self, ctx: &egui::Context) {
-        while self.card_durations.in_flight < MAX_CONCURRENT_CARD_PREVIEW_LOADS {
-            let Some(path) = self.card_durations.pending_paths.pop_front() else {
-                break;
-            };
-
-            let Some(entry) = self.card_durations.entries.get_mut(&path) else {
-                continue;
-            };
-            if !entry.queued {
-                continue;
-            }
-
-            entry.queued = false;
-            entry.loading = true;
-            let sender = self.card_durations.sender.clone();
-            let repaint_ctx = ctx.clone();
-            self.card_durations.in_flight += 1;
-            thread::spawn(move || {
-                let _ = sender.send(CardDurationLoadResult {
-                    path: path.clone(),
-                    duration_seconds: load_windows_media_duration_seconds(&path),
+                let _ = sender.send(CardPreviewLoadResult {
+                    path, pixels, duration_seconds, cancel,
                 });
-                repaint_ctx.request_repaint();
-            });
+                repaint.request_repaint();
+            }));
         }
     }
 
     fn clear_card_previews(&mut self) {
+        for entry in self.card_previews.entries.values() {
+            entry.cancel.store(true, Ordering::Relaxed);
+        }
         self.card_previews.entries.clear();
         self.card_previews.pending_paths.clear();
-        self.card_previews.in_flight = 0;
-        self.card_durations.entries.clear();
-        self.card_durations.pending_paths.clear();
-        self.card_durations.in_flight = 0;
     }
 
     fn refresh_active_search(&mut self) {
+        self.cancel_selection();
         let (query, page, sort_field, sort_direction) = {
             let tab = self.active_tab();
             (
@@ -1090,6 +758,10 @@ impl FileIndexerApp {
             return;
         }
 
+        #[cfg(not(windows))]
+        let export_dir = dirs::download_dir().or_else(dirs::home_dir)
+            .unwrap_or_else(env::temp_dir).join("file-indexer-exports");
+        #[cfg(windows)]
         let export_dir = match env::current_dir() {
             Ok(dir) => dir.join("exports"),
             Err(err) => {
@@ -1152,27 +824,20 @@ impl FileIndexerApp {
     }
 
     fn commit_ffmpeg_preview_settings(&mut self, ctx: &egui::Context) {
-        let parsed_count = self.ffmpeg_thumbnail_count_input.trim().parse::<usize>();
-        let parsed_interval = self.ffmpeg_interval_seconds_input.trim().parse::<u32>();
-        let (Ok(thumbnail_count), Ok(interval_seconds)) = (parsed_count, parsed_interval) else {
+        let Ok(thumbnail_count) = self.ffmpeg_thumbnail_count_input.trim().parse::<usize>() else {
+            self.ffmpeg_thumbnail_count_input = self.ffmpeg_preview_settings.thumbnail_count.to_string();
             return;
         };
-
-        let requested = FfmpegPreviewSettings {
-            thumbnail_count,
-            interval_seconds,
-        };
+        let requested = FfmpegPreviewSettings { thumbnail_count };
         let Ok(normalized) = self.db.save_ffmpeg_preview_settings(requested) else {
             self.status = "Failed to save FFmpeg preview settings".to_string();
             return;
         };
 
-        let changed = normalized.thumbnail_count != self.ffmpeg_preview_settings.thumbnail_count
-            || normalized.interval_seconds != self.ffmpeg_preview_settings.interval_seconds;
+        let changed = normalized.thumbnail_count != self.ffmpeg_preview_settings.thumbnail_count;
         self.ffmpeg_preview_settings = normalized;
         self.ffmpeg_thumbnail_count_input = normalized.thumbnail_count.to_string();
-        self.ffmpeg_interval_seconds_input = normalized.interval_seconds.to_string();
-
+        if changed { self.clear_card_previews(); }
         if changed && self.is_video_extension(&self.selected_preview.selected_extension) {
             self.rerender_selected_preview(ctx);
         }
@@ -1201,9 +866,7 @@ impl FileIndexerApp {
                 if self.supports_preview(&self.selected_preview.selected_extension) {
                     self.rerender_selected_preview(ctx);
                 } else {
-                    self.selected_preview.textures.clear();
-                    self.selected_preview.loading = false;
-                    self.selected_preview.receiver = None;
+                    self.cancel_selection();
                     self.selected_preview.error =
                         Some("Preview is disabled for this extension in Options".to_string());
                 }
@@ -1254,53 +917,34 @@ impl FileIndexerApp {
         self.favorites_popup_open = false;
     }
 
-    fn toggle_star_active_tab(&mut self) {
-        let favorite = {
-            let tab = self.active_tab();
-            if tab.query.trim().is_empty() {
-                self.status = "Cannot favorite an empty search".to_string();
-                return;
-            }
+    fn favorite_index(&self, tab: &SearchTab) -> Option<usize> {
+        self.config.favorites.iter().position(|item| {
+            item.query == tab.query
+                && item.sort_field == tab.sort_field
+                && item.sort_direction == tab.sort_direction
+        })
+    }
 
-            FavoriteSearch {
+    fn toggle_active_favorite(&mut self) {
+        let tab = self.active_tab();
+        if tab.query.trim().is_empty() {
+            return;
+        }
+        if let Some(index) = self.favorite_index(tab) {
+            let removed = self.config.favorites.remove(index);
+            self.status = format!("Removed favorite '{}'", removed.name);
+        } else {
+            let favorite = FavoriteSearch {
                 name: tab.query.trim().to_string(),
                 query: tab.query.clone(),
                 sort_field: tab.sort_field.clone(),
                 sort_direction: tab.sort_direction.clone(),
-            }
-        };
-
-        if let Some(index) = self.config.favorites.iter().position(|item| {
-            item.query == favorite.query
-                && item.sort_field == favorite.sort_field
-                && item.sort_direction == favorite.sort_direction
-        }) {
-            let removed = self.config.favorites.remove(index);
-            self.save_config();
-            self.status = format!("Removed favorite '{}'", removed.name);
-            return;
+            };
+            self.status = format!("Saved favorite '{}'", favorite.name);
+            self.config.favorites.push(favorite);
+            self.config.favorites.sort_by_key(|item| item.name.to_lowercase());
         }
-
-        self.config.favorites.push(favorite.clone());
-        self.config
-            .favorites
-            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         self.save_config();
-        self.status = format!("Saved favorite '{}'", favorite.name);
-    }
-
-    fn active_tab_is_favorite(&self) -> bool {
-        let tab = self.active_tab();
-        let query = tab.query.trim();
-        if query.is_empty() {
-            return false;
-        }
-
-        self.config.favorites.iter().any(|favorite| {
-            favorite.query == tab.query
-                && favorite.sort_field == tab.sort_field
-                && favorite.sort_direction == tab.sort_direction
-        })
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -1325,7 +969,12 @@ impl FileIndexerApp {
         self.commit_scan_filters();
         let selected_roots = self.config.selected_roots.clone();
         if selected_roots.is_empty() {
-            self.status = "Select at least one drive before scanning".to_string();
+            self.status = "Select at least one location before scanning".to_string();
+            return;
+        }
+        #[cfg(not(windows))]
+        if let Some(root) = selected_roots.iter().find(|root| fs::read_dir(root).is_err()) {
+            self.status = format!("Cannot access {root}. Mount it or deselect it in Folders.");
             return;
         }
         let scan_filter = ScanFilter {
@@ -1439,6 +1088,7 @@ impl FileIndexerApp {
                                 "Scan complete: {} files indexed, {} skipped",
                                 stats.indexed_files, stats.skipped_entries
                             );
+                            #[cfg(windows)]
                             let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
                         }
                         refresh_search = true;
@@ -1488,7 +1138,7 @@ impl FileIndexerApp {
             } else {
                 let fraction = scan.completed_roots as f32 / scan.total_roots as f32;
                 ui.add(egui::ProgressBar::new(fraction).animate(true).text(format!(
-                    "Scanning drives: {} / {} complete; {} entries examined, {} files found",
+                    "Scanning: {} / {} complete; {} entries examined, {} files found",
                     scan.completed_roots, scan.total_roots, scan.examined_entries, scan.indexed_files
                 )));
             }
@@ -1516,101 +1166,12 @@ impl eframe::App for FileIndexerApp {
         self.poll_scan();
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
-        egui::TopBottomPanel::top("top_panel")
-            .frame(
-                egui::Frame::new()
-                    .fill(ctx.style().visuals.panel_fill)
-                    .inner_margin(egui::Margin::same(0)),
-            )
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(ui.visuals().panel_fill)
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
-                                ui.label(
-                                    RichText::new("File Indexer")
-                                        .size(H1_SIZE)
-                                        .strong(),
-                                );
-                                ui.add_space(14.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Indexed: {}  |  Last scan: {}",
-                                        format_number(self.total_files),
-                                        self.last_scan_label
-                                    ))
-                                    .size(BODY_SIZE),
-                                );
-                                if self.index_is_partial {
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new("Warning: partial index")
-                                            .color(ui.visuals().warn_fg_color)
-                                            .strong(),
-                                    );
-                                }
-                            });
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                egui::Frame::new()
-                                    .fill(ui.visuals().faint_bg_color)
-                                    .corner_radius(CornerRadius::same(10))
-                                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                    .inner_margin(egui::Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Storage: {}",
-                                                format_storage_size(self.storage_usage.total_bytes())
-                                            ))
-                                            .strong(),
-                                        );
-                                    });
-
-                                ui.add_space(10.0);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Options")
-                                                .size(BODY_SIZE)
-                                                .strong(),
-                                        )
-                                        .min_size(egui::vec2(104.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.options_popup_open = true;
-                                }
-
-                                ui.add_space(10.0);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Drives")
-                                                .size(BODY_SIZE)
-                                                .strong(),
-                                        )
-                                        .min_size(egui::vec2(104.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.drives_popup_open = true;
-                                }
-
-                                ui.add_space(10.0);
-                                egui::widgets::global_theme_preference_buttons(ui);
-
-                            });
-                        });
-                        self.show_scan_progress(ui);
-                    });
-            });
+        let previous_tab = self.active_tab().id;
+        self.show_header(ctx);
 
         self.poll_selected_preview_loaded(ctx);
         self.poll_card_previews_loaded(ctx);
-        self.poll_card_durations_loaded(ctx);
+
 
         egui::SidePanel::right("preview_panel")
             .resizable(false)
@@ -1631,7 +1192,7 @@ impl eframe::App for FileIndexerApp {
                 if self.selected_preview.selected_path.is_some() {
                     ui.add_space(2.0);
 
-                    if self.selected_preview.loading {
+                    if self.selected_preview.loading && self.selected_preview.textures.is_empty() {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
@@ -1639,7 +1200,7 @@ impl eframe::App for FileIndexerApp {
                                     .size(BODY_SIZE),
                             );
                         });
-                    } else if let Some(error) = self.selected_preview.error.as_deref() {
+                    } else if let Some(error) = self.selected_preview.error.as_deref().filter(|_| self.selected_preview.textures.is_empty()) {
                         ui.label(
                             RichText::new(error)
                                 .size(BODY_SIZE)
@@ -1647,7 +1208,7 @@ impl eframe::App for FileIndexerApp {
                         );
                         ui.small(
                             RichText::new(
-                                "Video previews here always use bundled tools from tools/ffmpeg next to the app, or fall back to PATH. Image previews use local decoding.",
+                                "Video previews use optional FFmpeg. Image previews are built in.",
                             )
                             .size(SMALL_SIZE),
                         );
@@ -1673,6 +1234,8 @@ impl eframe::App for FileIndexerApp {
                                 );
                                 ui.add_space(10.0);
                             }
+                            if self.selected_preview.loading { ui.spinner(); }
+                            if let Some(error) = &self.selected_preview.error { ui.small(error); }
                         });
                     }
                 } else {
@@ -1692,116 +1255,9 @@ impl eframe::App for FileIndexerApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-
-                ui.horizontal(|ui| {
-                    let action_button = |label: &str| {
-                        egui::Button::new(
-                            RichText::new(label)
-                                .size(BODY_SIZE)
-                                .strong(),
-                        )
-                        .min_size(egui::vec2(112.0, 32.0))
-                    };
-
-                    if ui
-                        .add(action_button("New Tab"))
-                        .clicked()
-                    {
-                        self.add_tab();
-                    }
-
-                    let star_label = if self.active_tab_is_favorite() {
-                        "Unstar"
-                    } else {
-                        "Star"
-                    };
-                    if ui.add(action_button(star_label)).clicked() {
-                        self.toggle_star_active_tab();
-                    }
-
-                    if ui
-                        .add(action_button("Favorites"))
-                        .clicked()
-                    {
-                        self.favorites_popup_open = true;
-                    }
-
-                    let export_enabled = !self.active_tab().query.trim().is_empty();
-                    if ui
-                        .add_enabled(
-                            export_enabled,
-                            action_button("Export M3U"),
-                        )
-                        .clicked()
-                    {
-                        self.export_active_search_m3u();
-                    }
-                });
-
-                ui.add_space(2.0);
-
-                let mut close_index = None;
-                egui::ScrollArea::horizontal()
-                    .id_salt("tabs_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(58.0)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            for index in 0..self.tabs.len() {
-                                let selected = self.active_tab == index;
-                                let tab_title = self.tabs[index].title.clone();
-                                let tab_fill = if selected {
-                                    ui.visuals().selection.bg_fill
-                                } else {
-                                    ui.visuals().widgets.inactive.bg_fill
-                                };
-                                let tab_stroke = if selected {
-                                    ui.visuals().selection.stroke
-                                } else {
-                                    ui.visuals().widgets.inactive.bg_stroke
-                                };
-
-                                egui::Frame::new()
-                                    .fill(tab_fill)
-                                    .corner_radius(CornerRadius::same(10))
-                                    .stroke(tab_stroke)
-                                    .inner_margin(egui::Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let tab_button = egui::Button::new(
-                                                RichText::new(tab_title)
-                                                    .size(BODY_SIZE)
-                                                    .strong(),
-                                            )
-                                            .frame(false)
-                                            .min_size(egui::vec2(104.0, 24.0));
-                                            if ui.add(tab_button).clicked() {
-                                                self.active_tab = index;
-                                            }
-                                            if self.tabs.len() > 1
-                                                && ui
-                                                    .link(
-                                                        RichText::new("x")
-                                                            .size(BODY_SIZE - 2.0)
-                                                            .strong(),
-                                                    )
-                                                    .clicked()
-                                            {
-                                                close_index = Some(index);
-                                            }
-                                        });
-                                    });
-                            }
-                        });
-                    });
-
-                if let Some(index) = close_index {
-                    self.close_tab(index);
-                }
-
-                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 12.0;
+                self.show_search_tabs(ui);
+                ui.spacing_mut().item_spacing.y = 10.0;
 
                 let active_index = self.active_tab;
                 let mut search_changed = false;
@@ -2042,7 +1498,7 @@ impl eframe::App for FileIndexerApp {
                             == Some(result.full_path.as_str());
                         let preview_supported = self.supports_preview(&result.extension);
                         let duration_label = self
-                            .card_durations
+                            .card_previews
                             .entries
                             .get(&result.full_path)
                             .and_then(|entry| entry.duration_seconds)
@@ -2118,11 +1574,12 @@ impl eframe::App for FileIndexerApp {
                                                 );
                                                 ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
-                                                    if ui.button("Open File").clicked() {
+                                                    if ui.add(self.icons.button(Icon::Open, "Open File")).clicked() {
                                                         let _ = open_with_registered_app(&result.full_path);
                                                     }
-                                                    if ui.button("Reveal in Explorer").clicked() {
-                                                        let _ = open_in_explorer(&result.full_path);
+                                                    let label = if cfg!(windows) { "Reveal in Explorer" } else { "Open Folder" };
+                                                    if ui.add(self.icons.button(Icon::Reveal, label)).clicked() {
+                                                        let _ = open_containing_folder(&result.full_path);
                                                     }
                                                 });
                                                     },
@@ -2134,9 +1591,8 @@ impl eframe::App for FileIndexerApp {
                         );
                         let card_response = card.response;
                         if preview_supported {
-                            self.ensure_card_preview_requested(ctx, result);
+                            self.ensure_card_preview_requested(result);
                         }
-                        self.ensure_card_duration_requested(ctx, result);
                         if preview_selected && keyboard_selection_changed {
                             card_response.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -2157,9 +1613,14 @@ impl eframe::App for FileIndexerApp {
                 );
             });
 
+        if previous_tab != self.active_tab().id {
+            self.cancel_selection();
+        }
+        self.pump_card_preview_queue(ctx);
+
         if self.drives_popup_open {
             let mut popup_open = self.drives_popup_open;
-            egui::Window::new("Drives")
+            egui::Window::new(LOCATIONS_LABEL)
                 .open(&mut popup_open)
                 .collapsible(false)
                 .resizable(true)
@@ -2174,13 +1635,13 @@ impl eframe::App for FileIndexerApp {
                 .show(ctx, |ui| {
                     ui.scope(|ui| {
                         ui.label(
-                            RichText::new("Drives")
+                            RichText::new(LOCATIONS_LABEL)
                                 .strong()
                                 .size(H2_SIZE),
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Choose which drives are indexed, then rebuild when needed.")
+                            RichText::new("Choose where to scan, then rebuild when needed.")
                                 .size(BODY_SIZE),
                         );
                         ui.add_space(8.0);
@@ -2246,8 +1707,10 @@ impl eframe::App for FileIndexerApp {
                         );
                         ui.add_space(8.0);
 
+                        #[cfg(not(windows))]
+                        self.show_folder_input(ui);
                         egui::ScrollArea::vertical()
-                            .max_height(320.0)
+                            .max_height(if cfg!(windows) { 320.0 } else { 230.0 })
                             .show(ui, |ui| {
                                 let available_roots = self.available_roots.clone();
                                 for root in &available_roots {
@@ -2354,13 +1817,12 @@ impl eframe::App for FileIndexerApp {
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("FFmpeg preview extraction")
+                            RichText::new("Video previews · evenly spaced across the video")
                                 .size(BODY_SIZE),
                         );
                         ui.add_space(10.0);
 
                         let mut thumbs_response = None;
-                        let mut interval_response = None;
                         let mut image_extensions_response = None;
                         let mut video_extensions_response = None;
                         egui::Grid::new("options_ffmpeg_grid")
@@ -2368,25 +1830,13 @@ impl eframe::App for FileIndexerApp {
                             .spacing(egui::vec2(12.0, 8.0))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("Max images")
+                                    RichText::new("Max images (1–60)")
                                         .size(SMALL_SIZE - 1.0),
                                 );
                                 thumbs_response = Some(ui.add_sized(
                                     [56.0, 20.0],
                                     egui::TextEdit::singleline(
                                         &mut self.ffmpeg_thumbnail_count_input,
-                                    ),
-                                ));
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Seconds between images")
-                                        .size(SMALL_SIZE - 1.0),
-                                );
-                                interval_response = Some(ui.add_sized(
-                                    [64.0, 20.0],
-                                    egui::TextEdit::singleline(
-                                        &mut self.ffmpeg_interval_seconds_input,
                                     ),
                                 ));
                                 ui.end_row();
@@ -2420,12 +1870,10 @@ impl eframe::App for FileIndexerApp {
 
                         if let (
                             Some(thumbs_response),
-                            Some(interval_response),
                             Some(image_extensions_response),
                             Some(video_extensions_response),
                         ) = (
                             thumbs_response,
-                            interval_response,
                             image_extensions_response,
                             video_extensions_response,
                         )
@@ -2433,12 +1881,10 @@ impl eframe::App for FileIndexerApp {
                             let enter_pressed =
                                 ui.input(|input| input.key_pressed(egui::Key::Enter));
                             let commit_requested = thumbs_response.lost_focus()
-                                || interval_response.lost_focus()
                                 || image_extensions_response.lost_focus()
                                 || video_extensions_response.lost_focus()
                                 || (enter_pressed
                                     && (thumbs_response.has_focus()
-                                        || interval_response.has_focus()
                                         || image_extensions_response.has_focus()
                                         || video_extensions_response.has_focus()));
                             if commit_requested {
@@ -2552,7 +1998,11 @@ impl eframe::App for FileIndexerApp {
 
                         if filtered_favorites.is_empty() {
                             ui.label(
-                                RichText::new("No favorites match the current filter")
+                                RichText::new(if self.config.favorites.is_empty() {
+                                    "Double-click a search tab to save it here."
+                                } else {
+                                    "No favorites match the current filter"
+                                })
                                     .size(BODY_SIZE),
                             );
                         } else {
@@ -2586,7 +2036,11 @@ impl eframe::App for FileIndexerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.clear_card_previews();
         self.stop_selected_preview_workers();
+        for worker in self.card_previews.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -2693,7 +2147,8 @@ fn sort_direction_label(value: &SortDirection) -> &'static str {
     }
 }
 
-fn open_in_explorer(path: &str) -> Result<()> {
+#[cfg(windows)]
+fn open_containing_folder(path: &str) -> Result<()> {
     Command::new("explorer.exe")
         .arg("/select,")
         .arg(path)
@@ -2701,6 +2156,7 @@ fn open_in_explorer(path: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn open_with_registered_app(path: &str) -> Result<()> {
     Command::new("rundll32.exe")
         .arg("url.dll,FileProtocolHandler")
@@ -2763,45 +2219,6 @@ fn file_count_label_for_root(info: Option<&RootScanInfo>) -> String {
         .unwrap_or_else(|| "Indexed files: 0".to_string())
 }
 
-fn load_selected_preview_bytes(
-    path: &str,
-    extension: &str,
-    image_extensions: &std::collections::HashSet<String>,
-    video_extensions: &std::collections::HashSet<String>,
-    ffmpeg_preview_settings: FfmpegPreviewSettings,
-    cancel: &AtomicBool,
-) -> Result<Vec<PreviewFrameBytes>> {
-    ensure_preview_active(cancel)?;
-    if image_extensions.contains(extension) {
-        let image = render_image_preview(path, extension)?;
-        return Ok(vec![PreviewFrameBytes { bytes: image }]);
-    }
-
-    if video_extensions.contains(extension) {
-        let frames = render_video_previews(path, ffmpeg_preview_settings, cancel)?;
-        return Ok(frames);
-    }
-
-    anyhow::bail!("Preview is only available for common image and video files")
-}
-
-fn load_card_preview_pixels(
-    path: &str,
-    extension: &str,
-    image_extensions: &std::collections::HashSet<String>,
-    video_extensions: &std::collections::HashSet<String>,
-) -> Result<CardPreviewPixels> {
-    if image_extensions.contains(extension) {
-        return render_image_preview_pixels(path, extension);
-    }
-
-    if video_extensions.contains(extension) {
-        return render_windows_shell_video_preview_pixels(path);
-    }
-
-    anyhow::bail!("Preview is only available for common image and video files")
-}
-
 fn draw_card_preview(
     ui: &mut egui::Ui,
     preview: Option<&CardPreviewEntry>,
@@ -2832,7 +2249,7 @@ fn draw_card_preview(
                 return;
             };
 
-            if preview.loading || preview.queued {
+            if preview.loading {
                 ui.centered_and_justified(|ui| {
                     ui.spinner();
                 });
@@ -2857,20 +2274,17 @@ fn draw_card_preview(
         });
 }
 
-fn render_image_preview(path: &str, extension: &str) -> Result<Vec<u8>> {
-    if extension == "bmp" {
-        return fs::read(path).map_err(Into::into);
-    }
-
-    let mut image = ImageReader::open(path)?.decode()?;
-    let (width, height) = image.dimensions();
-    if width > 1600 || height > 1600 {
-        image = DynamicImage::ImageRgba8(image.thumbnail(1600, 1600).to_rgba8());
-    }
-
-    let mut bytes = Vec::new();
-    image.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Bmp)?;
-    Ok(bytes)
+fn render_image_preview(path: &str) -> Result<CardPreviewPixels> {
+    let image = ImageReader::open(path)?.decode()?;
+    let rgba = if image.width() > 1600 || image.height() > 1600 {
+        image.thumbnail(1600, 1600).into_rgba8()
+    } else {
+        image.into_rgba8()
+    };
+    Ok(CardPreviewPixels {
+        size: [rgba.width() as usize, rgba.height() as usize],
+        rgba: rgba.into_raw(),
+    })
 }
 
 fn render_image_preview_pixels(path: &str, extension: &str) -> Result<CardPreviewPixels> {
@@ -2901,87 +2315,6 @@ fn render_image_preview_pixels(path: &str, extension: &str) -> Result<CardPrevie
     })
 }
 
-fn render_video_previews(
-    path: &str,
-    ffmpeg_preview_settings: FfmpegPreviewSettings,
-    cancel: &AtomicBool,
-) -> Result<Vec<PreviewFrameBytes>> {
-    ensure_preview_active(cancel)?;
-    let ffmpeg_path = find_media_tool("ffmpeg")?;
-    let seek_times = ffmpeg_preview_seek_times(path, ffmpeg_preview_settings);
-    let output_dir = preview_temp_dir(path, "video", Some(ffmpeg_preview_settings))?;
-    let mut frame_paths = validated_ffmpeg_frame_paths(&output_dir, seek_times.len());
-
-    if frame_paths.is_none() {
-        let job_id = NEXT_PREVIEW_JOB_ID.fetch_add(1, Ordering::Relaxed);
-        let partial_dir = output_dir.with_extension(format!("partial_{}_{}", process::id(), job_id));
-        fs::create_dir_all(&partial_dir)?;
-        let extraction = (|| -> Result<()> {
-            run_ffmpeg_preview_frames(&ffmpeg_path, path, &partial_dir, &seek_times, cancel)?;
-            ensure_preview_active(cancel)?;
-            let generated = discover_ffmpeg_frame_paths(&partial_dir);
-            validate_ffmpeg_frames(&generated, seek_times.len())?;
-            fs::write(partial_dir.join("complete"), seek_times.len().to_string())?;
-            ensure_preview_active(cancel)?;
-            if validated_ffmpeg_frame_paths(&output_dir, seek_times.len()).is_none() {
-                if output_dir.exists() {
-                    fs::remove_dir_all(&output_dir)?;
-                }
-                fs::rename(&partial_dir, &output_dir)?;
-            }
-            Ok(())
-        })();
-        let _ = fs::remove_dir_all(&partial_dir);
-        extraction?;
-        frame_paths = validated_ffmpeg_frame_paths(&output_dir, seek_times.len());
-    }
-
-    ensure_preview_active(cancel)?;
-    let frame_paths = frame_paths.ok_or_else(|| anyhow::anyhow!("preview cache is incomplete for {path}"))?;
-    let read_started_at = Instant::now();
-    log_preview_timing(path, "ffmpeg frame read start", read_started_at.elapsed());
-    let frames = frame_paths
-        .into_iter()
-        .map(|frame_path| {
-            ensure_preview_active(cancel)?;
-            Ok(PreviewFrameBytes { bytes: fs::read(frame_path)? })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    log_preview_timing(path, "ffmpeg frame read complete", read_started_at.elapsed());
-
-    if frames.is_empty() {
-        anyhow::bail!("ffmpeg did not render any preview frames for {path}");
-    }
-
-    Ok(frames)
-}
-
-fn preview_temp_dir(
-    path: &str,
-    kind: &str,
-    ffmpeg_preview_settings: Option<FfmpegPreviewSettings>,
-) -> Result<std::path::PathBuf> {
-    let mut hasher = DefaultHasher::new();
-    const PREVIEW_CACHE_VERSION: u32 = 5;
-    PREVIEW_CACHE_VERSION.hash(&mut hasher);
-    kind.hash(&mut hasher);
-    path.hash(&mut hasher);
-    let metadata = fs::metadata(path)?;
-    metadata.len().hash(&mut hasher);
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|elapsed| elapsed.as_nanos())
-        .hash(&mut hasher);
-    if let Some(settings) = ffmpeg_preview_settings {
-        settings.thumbnail_count.hash(&mut hasher);
-        settings.interval_seconds.hash(&mut hasher);
-    }
-    let hash = hasher.finish();
-    Ok(preview_cache_root().join(format!("{kind}_{hash}")))
-}
-
 fn ensure_preview_active(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         anyhow::bail!("preview cancelled")
@@ -2989,57 +2322,7 @@ fn ensure_preview_active(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn validated_ffmpeg_frame_paths(
-    output_dir: &std::path::Path,
-    expected_count: usize,
-) -> Option<Vec<std::path::PathBuf>> {
-    if fs::read_to_string(output_dir.join("complete")).ok()? != expected_count.to_string() {
-        return None;
-    }
-    let paths = discover_ffmpeg_frame_paths(output_dir);
-    validate_ffmpeg_frames(&paths, expected_count).ok()?;
-    Some(paths)
-}
-
-fn validate_ffmpeg_frames(paths: &[std::path::PathBuf], expected_count: usize) -> Result<()> {
-    if paths.len() != expected_count {
-        anyhow::bail!("expected {expected_count} preview frames, found {}", paths.len());
-    }
-    for (index, path) in paths.iter().enumerate() {
-        let expected_name = format!("frame_{:02}.jpg", index + 1);
-        if path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str())
-            || fs::metadata(path)?.len() < 100
-        {
-            anyhow::bail!("invalid preview frame: {}", path.display());
-        }
-        let mut header = [0_u8; 3];
-        fs::File::open(path)?.read_exact(&mut header)?;
-        if header != [0xff, 0xd8, 0xff] {
-            anyhow::bail!("invalid JPEG preview frame: {}", path.display());
-        }
-    }
-    Ok(())
-}
-
-fn discover_ffmpeg_frame_paths(output_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = fs::read_dir(output_dir) else {
-        return Vec::new();
-    };
-
-    let mut frame_paths = entries
-        .filter_map(|entry| entry.ok().map(|value| value.path()))
-        .filter(|frame_path| {
-            frame_path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("jpg"))
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
-    frame_paths.sort();
-    frame_paths
-}
-
+#[cfg(windows)]
 fn app_temp_root() -> std::path::PathBuf {
     if let Ok(current_exe) = env::current_exe() {
         if let Some(exe_dir) = current_exe.parent() {
@@ -3086,15 +2369,7 @@ fn format_storage_size(bytes: u64) -> String {
     }
 }
 
-fn log_preview_timing(path: &str, stage: &str, elapsed: std::time::Duration) {
-    let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    eprintln!(
-        "[{timestamp}] [preview] {stage} | elapsed={}ms | path={}",
-        elapsed.as_millis(),
-        path
-    );
-}
-
+#[cfg(windows)]
 fn media_tool_candidates(name: &str) -> Vec<std::path::PathBuf> {
     let exe_name = format!("{name}.exe");
     let mut candidates = Vec::new();
@@ -3110,115 +2385,12 @@ fn media_tool_candidates(name: &str) -> Vec<std::path::PathBuf> {
         }
     }
 
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join(&exe_name));
-        candidates.push(cwd.join("tools").join("ffmpeg").join(&exe_name));
-        candidates.push(cwd.join("ffmpeg").join(&exe_name));
-    }
 
     candidates
 }
 
-fn find_media_tool(name: &str) -> Result<std::path::PathBuf> {
-    for candidate in media_tool_candidates(name) {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-
-    Ok(std::path::PathBuf::from(name))
-}
-
-fn run_ffmpeg_preview_frames(
-    ffmpeg_path: &std::path::Path,
-    path: &str,
-    output_dir: &std::path::Path,
-    seek_times: &[u32],
-    cancel: &AtomicBool,
-) -> Result<()> {
-    let ffmpeg_started_at = Instant::now();
-    log_preview_timing(path, "ffmpeg extraction start", ffmpeg_started_at.elapsed());
-
-    let mut command = Command::new(ffmpeg_path);
-    command.creation_flags(CREATE_NO_WINDOW);
-    command.arg("-y").arg("-loglevel").arg("error");
-
-    for (index, seek_secs) in seek_times.iter().enumerate() {
-        let output_path = output_dir.join(format!("frame_{:02}.jpg", index + 1));
-        command
-            .arg("-ss")
-            .arg(seek_secs.to_string())
-            .arg("-i")
-            .arg(path)
-            .arg("-map")
-            .arg(format!("{index}:v:0"))
-            .arg("-an")
-            .arg("-frames:v")
-            .arg("1")
-            .arg("-vf")
-            .arg("scale=320:-1:force_original_aspect_ratio=decrease")
-            .arg("-q:v")
-            .arg("5")
-            .arg(output_path);
-    }
-
-    ensure_preview_active(cancel)?;
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::bail!("ffmpeg was not found. Put ffmpeg.exe in tools/ffmpeg next to the app or on PATH")
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("preview cancelled");
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err.into());
-            }
-        }
-    };
-    log_preview_timing(path, "ffmpeg extraction complete", ffmpeg_started_at.elapsed());
-
-    if status.success() {
-        ensure_preview_active(cancel)
-    } else {
-        anyhow::bail!("ffmpeg failed to render preview for {path}")
-    }
-}
-
-fn ffmpeg_preview_seek_times(path: &str, settings: FfmpegPreviewSettings) -> Vec<u32> {
-    let requested = (0..settings.thumbnail_count)
-        .map(|index| index as u32 * settings.interval_seconds)
-        .collect::<Vec<_>>();
-
-    let Some(duration_seconds) = load_windows_media_duration_seconds(path) else {
-        return requested;
-    };
-
-    if duration_seconds == 0 {
-        return vec![0];
-    }
-
-    let mut seek_times = requested
-        .into_iter()
-        .filter(|seek_secs| u64::from(*seek_secs) < duration_seconds)
-        .collect::<Vec<_>>();
-    if seek_times.is_empty() {
-        seek_times.push(0);
-    }
-    seek_times
-}
-
-fn load_windows_media_duration_seconds(path: &str) -> Option<u64> {
+#[cfg(windows)]
+fn load_media_duration_seconds(path: &str) -> Option<u64> {
     let mut wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().collect();
     wide.push(0);
 
@@ -3228,8 +2400,7 @@ fn load_windows_media_duration_seconds(path: &str) -> Option<u64> {
             let shell_item: IShellItem2 =
                 SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
             let duration_100ns = shell_item.GetUInt64(&PKEY_MEDIA_DURATION).ok()?;
-            let seconds = duration_100ns.div_ceil(10_000_000);
-            Some(seconds)
+            (duration_100ns > 0).then(|| duration_100ns.div_ceil(10_000_000))
         })();
         if com_init {
             CoUninitialize();
@@ -3238,17 +2409,8 @@ fn load_windows_media_duration_seconds(path: &str) -> Option<u64> {
     }
 }
 
-fn load_preview_texture(ctx: &egui::Context, uri: &str, bytes: &[u8]) -> Result<egui::TextureHandle> {
-    let image = image::load_from_memory(bytes)?.to_rgba8();
-    let (width, height) = image.dimensions();
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        image.as_raw(),
-    );
-    Ok(ctx.load_texture(uri.to_string(), color_image, Default::default()))
-}
-
-fn render_windows_shell_video_preview_pixels(path: &str) -> Result<CardPreviewPixels> {
+#[cfg(windows)]
+fn render_video_preview_pixels(path: &str) -> Result<CardPreviewPixels> {
     let mut wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().collect();
     wide.push(0);
 
@@ -3273,6 +2435,7 @@ fn render_windows_shell_video_preview_pixels(path: &str) -> Result<CardPreviewPi
     }
 }
 
+#[cfg(windows)]
 fn hbitmap_to_card_preview_pixels(bitmap: HBITMAP) -> Result<CardPreviewPixels> {
     unsafe {
         let mut info = BITMAP::default();
@@ -3381,29 +2544,5 @@ fn format_number(value: i64) -> String {
         format!("-{formatted}")
     } else {
         formatted
-    }
-}
-
-#[cfg(test)]
-mod preview_cache_tests {
-    use super::*;
-
-    #[test]
-    fn incomplete_or_corrupt_frames_are_not_cache_hits() {
-        let id = NEXT_PREVIEW_JOB_ID.fetch_add(1, Ordering::Relaxed);
-        let cache_dir = env::temp_dir().join(format!("file_indexer_cache_test_{}_{}", process::id(), id));
-        fs::create_dir_all(&cache_dir).unwrap();
-        let mut jpeg = vec![0_u8; 100];
-        jpeg[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
-        fs::write(cache_dir.join("frame_01.jpg"), &jpeg).unwrap();
-        fs::write(cache_dir.join("complete"), "2").unwrap();
-        assert!(validated_ffmpeg_frame_paths(&cache_dir, 2).is_none());
-
-        fs::write(cache_dir.join("frame_02.jpg"), &jpeg).unwrap();
-        assert_eq!(validated_ffmpeg_frame_paths(&cache_dir, 2).unwrap().len(), 2);
-
-        fs::write(cache_dir.join("frame_02.jpg"), b"invalid").unwrap();
-        assert!(validated_ffmpeg_frame_paths(&cache_dir, 2).is_none());
-        fs::remove_dir_all(cache_dir).unwrap();
     }
 }

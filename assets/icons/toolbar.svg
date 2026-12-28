@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="672" height="48" viewBox="0 0 336 24" color="#fff" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <g id="new-tab" transform="translate(0 0)"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 12h8m-4-4v8"/></g></g>
+  <g id="favorite" transform="translate(24 0)"><path d="m12 3 2.85 5.85 6.45.95-4.65 4.56 1.1 6.4L12 17.72l-5.75 3.04 1.1-6.4L2.7 9.8l6.45-.95Z" stroke="currentColor" fill="none" stroke-linejoin="round" stroke-width="1.8"/></g>
+  <g id="export" transform="translate(48 0)"><path d="M3 5h11M3 10h8m-8 5h6m8-6v11m-4-4 4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+  <g id="folders" transform="translate(72 0)"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M2.5 7a2 2 0 0 1 2-2h5l2.5 3h7.5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2Z"/><path d="M3 11h18"/></g></g>
+  <g id="drives" transform="translate(96 0)"><path d="M3 12 5.8 5.4Q6 5 7 5h10q1 0 1.2.4L21 12"/><rect x="2.5" y="11.5" width="19" height="7.5" rx="2.5"/><path d="M6.5 15.25h.1m3.4 0h.1"/></g>
+  <g id="options" transform="translate(120 0)"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></g></g>
+  <g id="light" transform="translate(144 0)"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g></g>
+  <g id="dark" transform="translate(168 0)"><path d="M20.8 14.6A9 9 0 0 1 9.4 3.2 9 9 0 1 0 20.8 14.6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></g>
+  <g id="system" transform="translate(192 0)"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M12 17v3m-4 0h8"/></g></g>
+  <g id="starred" transform="translate(216 0)"><path d="m12 3 2.85 5.85 6.45.95-4.65 4.56 1.1 6.4L12 17.72l-5.75 3.04 1.1-6.4L2.7 9.8l6.45-.95Z" stroke="currentColor" fill="currentColor" stroke-linejoin="round" stroke-width="1.8"/></g>
+  <g id="storage" transform="translate(240 0)"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 4 16 4 16 0v-13M4 12c0 4 16 4 16 0"/></g>
+  <g id="close" transform="translate(264 0)"><path d="m6 6 12 12M18 6 6 18"/></g>
+  <g id="open" transform="translate(288 0)"><path d="M13 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M11 13 21 3M14 3h7v7"/></g>
+  <g id="reveal" transform="translate(312 0)"><path d="M3 18V6a2 2 0 0 1 2-2h5l2.5 3H18a2 2 0 0 1 2 2v2M3 18l3-7h16l-3 8H4Z"/></g>
+</svg>

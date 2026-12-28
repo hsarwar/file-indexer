@@ -40,6 +40,8 @@ where
     let mut stats = ScanStats::default();
     let mut visited_roots = Vec::new();
     let mut examined_entries = 0;
+    #[cfg(not(windows))]
+    let app_dirs = [crate::config::app_data_dir().ok(), Some(crate::app_temp_root())];
 
     for (root_index, root) in roots.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -48,7 +50,16 @@ where
         visited_roots.push(root.clone());
         progress(root, stats.indexed_files, examined_entries, root_index);
         let root_path = PathBuf::from(root);
-        for entry in WalkDir::new(&root_path).follow_links(false).into_iter() {
+        let entries = WalkDir::new(&root_path).follow_links(false).into_iter();
+        #[cfg(not(windows))]
+        let entries = entries.filter_entry(|entry| {
+            // Visit nested selections once, under their own root. Never index our preview JPEGs.
+            let path = entry.path();
+            !entry.file_type().is_dir()
+                || (!app_dirs.iter().flatten().any(|dir| path == dir)
+                    && (entry.depth() == 0 || !roots.iter().any(|r| path == std::path::Path::new(r))))
+        });
+        for entry in entries {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -111,6 +122,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn nested_selections_do_not_duplicate_files() {
+        let base = std::env::temp_dir().join(format!("indexer_nested_{}", std::process::id()));
+        let child = base.join("Video Files");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("Film.mp4"), b"test").unwrap();
+        std::fs::write(child.join("film.mp4"), b"test").unwrap();
+        let roots = [base.display().to_string(), child.display().to_string()];
+        let filter = ScanFilter { extensions: HashSet::new(), min_size_bytes: 0 };
+        let result = scan_roots(&roots, &filter, &AtomicBool::new(false), |_, _, _, _| {});
+        assert_eq!(result.records.len(), 2);
+        assert!(result.records.iter().all(|r| r.root == roots[1]));
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn cancelling_after_first_root_keeps_its_records() {

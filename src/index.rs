@@ -53,7 +53,6 @@ pub struct RootScanInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct FfmpegPreviewSettings {
     pub thumbnail_count: usize,
-    pub interval_seconds: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -395,26 +394,12 @@ impl IndexStore {
         let thumbnail_count = load_setting_usize(
             &conn,
             "ffmpeg_preview_thumbnail_count",
-            15,
+            10,
             1,
             60,
         )?;
-        let interval_seconds = match load_optional_setting_u32(
-            &conn,
-            "ffmpeg_preview_interval_seconds",
-        )? {
-            Some(value) => value.clamp(1, 3600),
-            None => {
-                let migrated_minutes = load_optional_setting_u32(
-                    &conn,
-                    "ffmpeg_preview_interval_minutes",
-                )?;
-                migrated_minutes.map(|value| value.saturating_mul(60)).unwrap_or(120)
-            }
-        };
         Ok(FfmpegPreviewSettings {
             thumbnail_count,
-            interval_seconds,
         })
     }
 
@@ -424,7 +409,6 @@ impl IndexStore {
     ) -> Result<FfmpegPreviewSettings> {
         let normalized = FfmpegPreviewSettings {
             thumbnail_count: settings.thumbnail_count.clamp(1, 60),
-            interval_seconds: settings.interval_seconds.clamp(1, 3600),
         };
         let conn = self.open()?;
         conn.execute(
@@ -435,19 +419,6 @@ impl IndexStore {
                 "ffmpeg_preview_thumbnail_count",
                 normalized.thumbnail_count.to_string()
             ],
-        )?;
-        conn.execute(
-            "INSERT INTO app_settings (key, value)
-             VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![
-                "ffmpeg_preview_interval_seconds",
-                normalized.interval_seconds.to_string()
-            ],
-        )?;
-        conn.execute(
-            "DELETE FROM app_settings WHERE key = ?1",
-            ["ffmpeg_preview_interval_minutes"],
         )?;
         Ok(normalized)
     }
@@ -683,11 +654,6 @@ fn load_setting_usize(
     Ok(parsed.unwrap_or(default).clamp(min, max))
 }
 
-fn load_optional_setting_u32(conn: &Connection, key: &str) -> Result<Option<u32>> {
-    Ok(load_optional_setting_string(conn, key)?
-        .and_then(|raw| raw.parse::<u32>().ok()))
-}
-
 fn load_optional_setting_u64(conn: &Connection, key: &str) -> Result<Option<u64>> {
     Ok(load_optional_setting_string(conn, key)?
         .and_then(|raw| raw.parse::<u64>().ok()))
@@ -784,6 +750,9 @@ pub fn build_record(
     full_path: &Path,
     metadata: &std::fs::Metadata,
 ) -> Option<FileRecord> {
+    // Lossy conversion can collapse distinct Linux paths into one SQLite key.
+    #[cfg(not(windows))]
+    full_path.to_str()?;
     let filename = full_path.file_name()?.to_string_lossy().to_string();
     let normalized_filename = normalize(&filename);
     let extension = full_path
