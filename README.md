@@ -47,14 +47,14 @@ Scrolling past a card or changing the selection cancels pending video work. File
 The amd64 package targets Ubuntu 22.04 or newer on Intel and AMD PCs. From the folder containing the downloaded package, run
 
 ```sh
-sudo apt install ./file-indexer_0.1.12-1_amd64.deb
+sudo apt install ./file-indexer_0.1.13-1_amd64.deb
 file-indexer --version
 file-indexer
 ```
 
 You can also launch **File Indexer** from Applications. In **Folders**, your home directory is selected by default. To scan just one directory, deselect home, enter an absolute path such as `/mnt/media`, click **Add folder**, then **Build Index**. The default filters select media files of at least 8192 bytes. To include all files, check **All extensions** and set the minimum size to 0.
 
-The Ubuntu package recommends `ffmpeg`. To omit recommended packages, use `sudo apt install --no-install-recommends ./file-indexer_0.1.12-1_amd64.deb`. The app uses `xdg-open` to open files and folders. Install `ffmpeg` for video thumbnails, duration and previews. The database defaults to `~/.local/share/file-indexer/index.sqlite3` and previews to `~/.cache/file-indexer/file_indexer_previews`. Playlists go into `file-indexer-exports` in Downloads or your home directory.
+The Ubuntu package recommends `ffmpeg`. To omit recommended packages, use `sudo apt install --no-install-recommends ./file-indexer_0.1.13-1_amd64.deb`. The app uses `xdg-open` to open files and folders. Install `ffmpeg` for video thumbnails, duration and previews. The database defaults to `~/.local/share/file-indexer/index.sqlite3` and previews to `~/.cache/file-indexer/file_indexer_previews`. Playlists go into `file-indexer-exports` in Downloads or your home directory.
 
 ### Build from source on Ubuntu
 
