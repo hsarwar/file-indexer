@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/time.h>
@@ -13,12 +14,15 @@
 #define EXPORT __attribute__((visibility("default")))
 #endif
 
+enum { EDGE = 440, ALIGNMENT = 64, RGB_STRIDE = (EDGE * 3 + ALIGNMENT - 1) & ~(ALIGNMENT - 1) };
+
 typedef struct {
     AVFormatContext *format;
     AVCodecContext *decoder;
     AVPacket *packet;
     AVFrame *frame;
     struct SwsContext *scale;
+    uint8_t *scratch;
     int stream;
     int64_t deadline;
     int (*cancelled)(const void *);
@@ -33,6 +37,7 @@ static int interrupted(void *opaque) {
 EXPORT void fi_close_v1(Preview *p) {
     if (!p) return;
     sws_freeContext(p->scale);
+    free(p->scratch);
     av_packet_free(&p->packet);
     av_frame_free(&p->frame);
     avcodec_free_context(&p->decoder);
@@ -78,8 +83,12 @@ EXPORT Preview *fi_open_v1(const char *path, int (*cancelled)(const void *),
     }
     if (!video || video->time_base.num <= 0 || video->time_base.den <= 0) goto fail;
     // Let the CLI handle automatic rotation for phone videos.
+#if LIBAVFORMAT_VERSION_MAJOR < 61
+    if (av_stream_get_side_data(video, AV_PKT_DATA_DISPLAYMATRIX, NULL)) goto fail;
+#else
     if (av_packet_side_data_get(video->codecpar->coded_side_data,
             video->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)) goto fail;
+#endif
     *seconds = video->duration > 0 ? video->duration * av_q2d(video->time_base)
                                   : (double)p->format->duration / AV_TIME_BASE;
     if (!(*seconds > 0 && *seconds < 1e9)) goto fail;
@@ -142,16 +151,28 @@ EXPORT int fi_read_v1(Preview *p, double seconds, double tolerance, uint8_t *rgb
         }
         if (f->width <= 0 || f->height <= 0 || f->width > 16384 || f->height > 16384) return 0;
         int edge = f->width > f->height ? f->width : f->height;
-        int w = (440 * f->width + edge/2) / edge;
-        int h = (440 * f->height + edge/2) / edge;
+        int w = (EDGE * f->width + edge/2) / edge;
+        int h = (EDGE * f->height + edge/2) / edge;
         if (!w || !h || capacity < (size_t)w*h*3 + 64) return 0;
         p->scale = sws_getCachedContext(p->scale, f->width, f->height, f->format,
                 w, h, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
         if (!p->scale) return 0;
-        uint8_t *planes[4] = {rgb};
-        int strides[4] = {w*3};
+        // Keep every destination row aligned, even for portrait or odd widths.
+        // Reserve space for the alignment offset and a final SIMD overrun guard.
+        if (!p->scratch) {
+            p->scratch = malloc(RGB_STRIDE * EDGE + ALIGNMENT - 1 + AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!p->scratch) return 0;
+        }
+        size_t offset_bytes = (0 - (uintptr_t)p->scratch) & (ALIGNMENT - 1);
+        uint8_t *aligned = p->scratch + offset_bytes;
+        uint8_t *planes[4] = {aligned};
+        int strides[4] = {RGB_STRIDE};
         if (sws_scale(p->scale, (const uint8_t *const *)f->data, f->linesize,
                       0, f->height, planes, strides) != h) return 0;
+        // The v1 Rust caller expects tightly packed RGB without row padding.
+        size_t row_bytes = (size_t)w * 3;
+        for (int y = 0; y < h; ++y)
+            memcpy(rgb + y * row_bytes, aligned + y * RGB_STRIDE, row_bytes);
         *width = w;
         *height = h;
         return 1;

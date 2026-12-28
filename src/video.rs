@@ -906,6 +906,8 @@ mod tests {
             let frame = session.read(t, 0.)?;
             assert!(frame.pixels.rgba[c] > 200);
             assert_eq!(frame.pixels.size, [440, 248]);
+            // Check the last row too so a leaked scaler stride cannot pass.
+            assert!(frame.pixels.rgba[4 * (440 * 248 - 1) + c] > 200);
         }
         cancel.store(true, Ordering::Relaxed);
         assert!(session.read(1., 0.).is_err());

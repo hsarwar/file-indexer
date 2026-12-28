@@ -31,7 +31,9 @@ export FILE_INDEXER_PREVIEW_LIB="$PWD/target/release/libfile-indexer-av.so"
 ./target/release/file-indexer
 ```
 
-The Windows bridge was tested with FFmpeg 8.1. The Linux bridge has not been runtime tested. The bridge and FFmpeg libraries are separate from Cargo builds.
+The Windows bridge was tested with FFmpeg 8.1. The Ubuntu trial decoded media with libavformat.so.58 before the alignment change. Rebuild the bridge separately from Cargo to pick up changes to the scaler. Its RGB destination uses a 64-byte aligned base and row stride. The bridge copies only visible pixels back to the packed v1 output buffer.
+
+To check the scaler, select a trusted, uncached video with the native bridge enabled. A cache hit bypasses scaling. With FI_TRACE enabled, look for target and actual timestamps and check for alignment warnings on stderr.
 
 ## Verify or disable
 
