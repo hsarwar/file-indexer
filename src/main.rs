@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod config;
+mod diagnostics;
+use diagnostics::debug_log;
 mod header;
 mod folders;
 mod playlist;
@@ -97,6 +99,7 @@ fn main() -> Result<()> {
         println!("{TITLE}");
         return Ok(());
     }
+    diagnostics::init();
     let viewport = egui::ViewportBuilder::default()
         .with_icon(header::window_icon()?)
         .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
@@ -447,7 +450,16 @@ impl FileIndexerApp {
                 repaint.request_repaint();
                 Ok(())
             };
-            let emit = |pixels| send(PreviewEvent::Frame(pixels));
+            let start = Instant::now();
+            let mut frames = 0;
+            let emit = |pixels| {
+                send(PreviewEvent::Frame(pixels))?;
+                frames += 1;
+                if frames == 1 {
+                    debug_log!("preview first frame ready in {}ms", start.elapsed().as_millis());
+                }
+                Ok(())
+            };
             let result = if image {
                 render_image_preview(&path).and_then(emit).map(|_| None)
             } else if video {
@@ -455,6 +467,8 @@ impl FileIndexerApp {
             } else {
                 Err(anyhow::anyhow!("Unsupported preview type"))
             };
+            debug_log!("preview finished in {}ms, frames sent={frames}, result={:?}",
+                start.elapsed().as_millis(), result.as_ref().map(|_| ()));
             let _ = send(PreviewEvent::Finished(result));
         }));
     }
@@ -690,6 +704,7 @@ impl FileIndexerApp {
             cards.in_flight += 1;
             cards.workers.retain(|worker| !worker.is_finished());
             cards.workers.push(thread::spawn(move || {
+                let started = Instant::now();
                 let mut duration_seconds = None;
                 let pixels = if cancel.load(Ordering::Relaxed) {
                     Err(anyhow::anyhow!("preview cancelled"))
@@ -698,6 +713,8 @@ impl FileIndexerApp {
                 } else {
                     video::card(&path, max, &cancel, &mut duration_seconds)
                 };
+                debug_log!("thumbnail finished in {}ms, result={:?}",
+                    started.elapsed().as_millis(), pixels.as_ref().map(|_| ()));
                 let _ = sender.send(CardPreviewLoadResult {
                     path, pixels, duration_seconds, cancel,
                 });
@@ -968,6 +985,8 @@ impl FileIndexerApp {
         });
 
         thread::spawn(move || {
+            let started = Instant::now();
+            debug_log!("scan started, folders={}", selected_roots.len());
             let result = (|| -> Result<String> {
                 let mut targets = selected_roots;
                 for path in &mut targets {
@@ -990,11 +1009,15 @@ impl FileIndexerApp {
                 );
 
                 let total_files = scan.records.len();
+                let saving = Instant::now();
+                debug_log!("scan traversal {}ms, matched={total_files}, skipped={}, offline={}",
+                    started.elapsed().as_millis(), scan.stats.skipped_entries, scan.offline.len());
                 if !scan.visited_roots.is_empty() && !scan.cancelled {
                     IndexStore::new(db_path)?.apply_scan(&scan, &owners, &cancel, |saved_files| {
                         let _ = sender.send(ScanMessage::Saving { saved_files, total_files });
                     })?;
                 }
+                debug_log!("index update {}ms", saving.elapsed().as_millis());
                 if scan.cancelled {
                     anyhow::bail!("Scan cancelled");
                 }
@@ -1009,6 +1032,7 @@ impl FileIndexerApp {
                 Ok(message)
             })();
 
+            debug_log!("scan finished in {}ms, result={result:?}", started.elapsed().as_millis());
             match result {
                 Ok(message) => {
                     let _ = sender.send(ScanMessage::Completed { message });

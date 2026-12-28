@@ -1,6 +1,7 @@
 //! Optional C ABI bridge to the user's FFmpeg libraries (native/preview.c).
-//! Only loaded for video selections and only from an explicit absolute path.
+//! Only loaded for video selections and only from package or explicitly configured absolute paths.
 use super::{Frame, ensure_preview_active};
+use crate::diagnostics::{self, debug_log};
 use anyhow::{Context, Result, ensure};
 use image::codecs::jpeg::JpegEncoder;
 use libloading::Library;
@@ -32,7 +33,7 @@ struct Api {
 
 fn load(path: &Path) -> Result<Library> {
     ensure!(path.is_absolute(), "Use an absolute library path");
-    // SAFETY: these are user-configured native libraries, never paths from media.
+    // SAFETY: these are package or user-configured native libraries, never paths from media.
     #[cfg(windows)]
     unsafe {
         use libloading::os::windows::{
@@ -46,15 +47,16 @@ fn load(path: &Path) -> Result<Library> {
     }
     #[cfg(not(windows))]
     unsafe {
-        Ok(Library::new(path)?)
+        use libloading::os::unix::{Library as UnixLib, RTLD_LOCAL, RTLD_NOW};
+        // Resolve dependencies now so an incompatible bridge can be skipped.
+        Ok(UnixLib::open(Some(path), RTLD_LOCAL | RTLD_NOW)?.into())
     }
 }
 
 impl Api {
-    fn load(path: &Path) -> Result<Self> {
+    fn load(path: &Path, _dir: Option<&Path>) -> Result<Self> {
         #[cfg(windows)]
-        let deps = if let Some(dir) = env::var_os("FILE_INDEXER_AV_DIR") {
-            let dir = PathBuf::from(dir);
+        let deps = if let Some(dir) = _dir {
             vec![
                 load(&dir.join("avformat-62.dll"))?,
                 load(&dir.join("swscale-9.dll"))?,
@@ -68,6 +70,11 @@ impl Api {
         // SAFETY: versioned exports match native/preview.c. The libraries are
         // retained for the entire lifetime of these function pointers.
         unsafe {
+            let compatible = bridge.get::<unsafe extern "C" fn() -> c_int>(b"fi_compatible_v1")?;
+            ensure!(compatible() == 1, "Incompatible FFmpeg library versions");
+            // Set logging once before publishing the API to other workers.
+            let set_debug = bridge.get::<unsafe extern "C" fn(c_int)>(b"fi_set_debug_v1")?;
+            set_debug(i32::from(diagnostics::enabled()));
             Ok(Self {
                 open: *bridge.get(b"fi_open_v1")?,
                 read: *bridge.get(b"fi_read_v1")?,
@@ -79,15 +86,149 @@ impl Api {
     }
 }
 
+// Only probe package paths and known installation directories. Never search
+// the current directory, PATH, or a selected video's parent for native code.
+#[cfg(windows)]
+fn windows_dirs(app: &Path, programs: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![app.to_owned(), app.join("tools/ffmpeg"), app.join("ffmpeg")];
+    if let Some(programs) = programs.filter(|p| p.is_absolute()) {
+        dirs.push(programs.join("FFmpeg/bin"));
+        let blender = programs.join("Blender Foundation");
+        if let Ok(entries) = blender.read_dir() {
+            let mut installed: Vec<_> = entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("Blender "))
+                .map(|entry| entry.path().join("blender.shared"))
+                .collect();
+            installed.sort();
+            dirs.extend(installed.into_iter().rev());
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn candidates(custom: Option<PathBuf>) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let Some(bridge) = custom.or_else(|| {
+        Some(
+            env::current_exe()
+                .ok()?
+                .with_file_name("file-indexer-av.dll"),
+        )
+    }) else {
+        return Vec::new();
+    };
+    if !bridge.is_absolute() || !bridge.is_file() {
+        return Vec::new();
+    }
+    let Some(app) = bridge.parent() else {
+        return Vec::new();
+    };
+    let dirs = if let Some(dir) = env::var_os("FILE_INDEXER_AV_DIR") {
+        vec![PathBuf::from(dir)]
+    } else {
+        let programs = env::var_os("ProgramFiles").map(PathBuf::from);
+        windows_dirs(app, programs.as_deref())
+    };
+    dirs.into_iter()
+        .filter(|dir| {
+            dir.is_absolute()
+                && [
+                    "avformat-62.dll",
+                    "avcodec-62.dll",
+                    "avutil-60.dll",
+                    "swscale-9.dll",
+                ]
+                .iter()
+                .all(|file| dir.join(file).is_file())
+        })
+        .map(|dir| (bridge.clone(), Some(dir)))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn candidates(custom: Option<PathBuf>) -> Vec<(PathBuf, Option<PathBuf>)> {
+    if let Some(path) = custom {
+        return vec![(path, None)];
+    }
+    #[cfg(target_os = "linux")]
+    return [62, 61, 60, 58]
+        .into_iter()
+        .map(|major| {
+            (
+                PathBuf::from(format!("/usr/lib/file-indexer/preview-{major}.so")),
+                None,
+            )
+        })
+        .collect();
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
+fn discover() -> Option<Api> {
+    let custom = env::var_os("FILE_INDEXER_PREVIEW_LIB").map(PathBuf::from);
+    if custom.as_deref() == Some(Path::new("off")) {
+        debug_log!("native previews disabled, using CLI");
+        return None;
+    }
+    for (bridge, dir) in candidates(custom) {
+        match Api::load(&bridge, dir.as_deref()) {
+            Ok(api) => {
+                debug_log!(
+                    "native FFmpeg bridge loaded: {}, libraries: {}",
+                    bridge.display(),
+                    dir.as_deref().unwrap_or(Path::new("system")).display()
+                );
+                return Some(api);
+            }
+            Err(err) => debug_log!("Skipping {}: {err}", bridge.display()),
+        }
+    }
+    debug_log!("no compatible native bridge found, using CLI if available");
+    None
+}
+
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
-    API.get_or_init(|| {
-        let path = PathBuf::from(env::var_os("FILE_INDEXER_PREVIEW_LIB")?);
-        Api::load(&path)
-            .map_err(|e| eprintln!("Optional video backend unavailable: {e}"))
-            .ok()
-    })
-    .as_ref()
+    API.get_or_init(discover).as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_relative_bridge() {
+        assert!(load(Path::new("untrusted-library")).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn package_directories_are_first() {
+        let app = Path::new(r"C:\Apps\File Indexer");
+        let dirs = windows_dirs(app, Some(Path::new("relative")));
+        assert_eq!(
+            dirs,
+            vec![app.to_owned(), app.join("tools/ffmpeg"), app.join("ffmpeg")]
+        );
+        assert!(candidates(Some(PathBuf::from("relative.dll"))).is_empty());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_uses_versioned_package_bridges() {
+        let paths = candidates(None);
+        assert_eq!(
+            paths.first().unwrap().0,
+            Path::new("/usr/lib/file-indexer/preview-62.so")
+        );
+        assert_eq!(
+            paths.last().unwrap().0,
+            Path::new("/usr/lib/file-indexer/preview-58.so")
+        );
+        assert!(
+            paths
+                .iter()
+                .all(|(path, dir)| path.is_absolute() && dir.is_none())
+        );
+    }
 }
 
 pub(super) fn enabled() -> bool {
@@ -123,6 +264,7 @@ impl<'a> Session<'a> {
             )
         };
         let handle = NonNull::new(ptr).context("Unsupported video or decoder")?;
+        debug_log!("native video session opened, duration={duration:.3}s");
         Ok(Self {
             api,
             handle,

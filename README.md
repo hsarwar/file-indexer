@@ -38,9 +38,15 @@ Indexing, search, favorites, playlist export and image previews work without FFm
 
 **Options → Max images** sets an upper limit from 1 to 60. The default is 10. Existing saved counts are retained. The old interval setting is ignored. File Indexer samples the midpoint of each equal section of the video. For ten images that is 5%, 15%, …, 95%. Short clips use fewer sections. If duration is unavailable, the app tries a single preview near the beginning.
 
-Visible result cards first use a native Windows thumbnail when available, then try embedded cover art and finally a video frame. The preview panel uses one FFmpeg process per batch of up to ten uncached frames. Each timestamp uses a separate input seek. Frames appear in order as they become available. Failed or dark frames may require an extra process for a retry. Long sections favor a fast seek to a nearby keyframe. Very dark or repeated keyframes trigger a more precise seek. Sections with no visible image can be skipped.
+Visible result cards first use a native Windows thumbnail when available, then try embedded cover art and finally a video frame. The preview panel automatically tries to open a video once and seek through it using compatible FFmpeg libraries. When native decoding is unavailable, it uses one FFmpeg process per batch of up to ten uncached frames. Each timestamp uses a separate input seek. Frames appear in order as they become available. Failed or dark frames may require an extra process for a retry. Long sections favor a fast seek to a nearby keyframe. Very dark or repeated keyframes trigger a more precise seek. Sections with no visible image can be skipped.
 
 Scrolling past a card or changing the selection cancels pending video work. File Indexer caches metadata, artwork and individual completed frames so returning to a video can reuse partial results. Cached panel images skip the 120 ms delay used before starting extraction. The panel also keeps textures for up to 16 recent videos within an estimated 32 MiB budget. Reuse depends on the video path, file size, modification time and requested image count. Clearing the preview cache in **Options** removes both saved images and recent textures.
+
+## Troubleshooting
+
+Launch from a terminal with `file-indexer --debug` (Windows PowerShell: `.\file-indexer.exe --debug`). Select an uncached video to see which decoder was used. To force the command-line fallback, set `FILE_INDEXER_PREVIEW_LIB=off` before starting File Indexer. Normal launches suppress preview traces and FFmpeg messages. The debug flag applies to one run and leaves the usual in-app error messages in place.
+
+Diagnostics go to standard error and include scan and preview timings, memory and disk cache activity, and decoder errors. File Indexer does not create log files. Terminal output may include private paths, so review it before sharing.
 
 ## Export M3U
 
@@ -60,14 +66,14 @@ Choose **Folders** on Windows or Linux. Browse for a directory or paste an absol
 The amd64 package targets Ubuntu 22.04 or newer on Intel and AMD PCs. From the folder containing the downloaded package, run
 
 ```sh
-sudo apt install ./file-indexer_0.1.17-1_amd64.deb
+sudo apt install ./file-indexer_0.1.19-1_amd64.deb
 file-indexer --version
 file-indexer
 ```
 
-You can also launch **File Indexer** from Applications. The default filters select media files of at least 8192 bytes. To include all files, check **All extensions** and set the minimum size to 0.
+You can also launch **File Indexer** from Applications. Both methods automatically try the installed bridges in `/usr/lib/file-indexer` for FFmpeg 8, 7, 6 and 4.4. No second launcher is required. The default filters select media files of at least 8192 bytes. To include all files, check **All extensions** and set the minimum size to 0.
 
-The Ubuntu package recommends `ffmpeg`. To omit recommended packages, use `sudo apt install --no-install-recommends ./file-indexer_0.1.17-1_amd64.deb`. The app uses `xdg-open` to open files and folders. Install `ffmpeg` for video thumbnails, duration and previews. The database defaults to `~/.local/share/file-indexer/index.sqlite3` and previews to `~/.cache/file-indexer/file_indexer_previews`.
+The Ubuntu package recommends `ffmpeg`. To omit recommended packages, use `sudo apt install --no-install-recommends ./file-indexer_0.1.19-1_amd64.deb`. The app uses `xdg-open` to open files and folders. Install `ffmpeg` for video thumbnails, duration and previews. The database defaults to `~/.local/share/file-indexer/index.sqlite3` and previews to `~/.cache/file-indexer/file_indexer_previews`.
 
 ### Build from source on Ubuntu
 
@@ -115,7 +121,9 @@ The version, indexed count, and last scan appear under File Indexer. Double-clic
 
 ## Windows FFmpeg Preview
 
-For video previews, put `ffmpeg.exe` and `ffprobe.exe` in one of these locations.
+Extract the Windows ZIP into a trusted folder. Keep `file-indexer-av.dll` beside `file-indexer.exe` and run the EXE. The app looks for FFmpeg 8 shared libraries beside the EXE, under `tools\ffmpeg` or `ffmpeg`, and in supported FFmpeg or Blender installations under Program Files. The ZIP contains the bridge, not the FFmpeg libraries. See [native preview builds](native/README.md) for details.
+
+For thumbnails, metadata and the command-line fallback, put `ffmpeg.exe` and `ffprobe.exe` in one of these locations.
 
 - same folder as the executable
 - `tools\ffmpeg\ffmpeg.exe`

@@ -2,6 +2,7 @@
 #[path = "native.rs"]
 mod native;
 use super::{CardPreviewPixels, ensure_preview_active, preview_cache_root};
+use crate::diagnostics::{self, debug_log};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
@@ -66,10 +67,11 @@ impl Tool {
         let mut cmd = Command::new(path);
         #[cfg(windows)]
         cmd.creation_flags(crate::CREATE_NO_WINDOW);
+        debug_log!("{} process starting", self.name);
         let mut child = cmd
             .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(diagnostics::child_stderr())
             .stdout(Stdio::piped())
             .spawn()
             .inspect_err(|err| {
@@ -105,6 +107,11 @@ impl Tool {
                 thread::sleep(Duration::from_millis(8));
             }
         })();
+        debug_log!(
+            "{} finished in {}ms, result={result:?}",
+            self.name,
+            start.elapsed().as_millis()
+        );
         if result.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -198,6 +205,7 @@ impl<'a> Video<'a> {
                 self.store("duration", session.duration.to_string().as_bytes());
                 return Ok((self, Some(session)));
             }
+            debug_log!("native session unavailable, trying CLI");
             ensure_preview_active(self.cancel)?;
         }
         Ok((self.load_info(ready)?, None))
@@ -216,6 +224,7 @@ impl<'a> Video<'a> {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         {
+            debug_log!("metadata disk cache hit");
             v.info = info;
         } else {
             wait_for_selection(ready, cancel)?;
@@ -295,10 +304,16 @@ impl<'a> Video<'a> {
 
     fn cached(&self, name: &str) -> Option<Frame> {
         let file = self.dir.join(name);
-        if fs::metadata(&file).ok()?.len() > 4 * 1024 * 1024 {
-            return None;
-        }
-        Frame::decode(fs::read(file).ok()?).ok()
+        let frame = fs::metadata(&file)
+            .ok()
+            .filter(|meta| meta.len() <= 4 * 1024 * 1024)
+            .and_then(|_| fs::read(file).ok())
+            .and_then(|data| Frame::decode(data).ok());
+        debug_log!(
+            "preview disk cache {} {name}",
+            if frame.is_some() { "hit" } else { "miss" }
+        );
+        frame
     }
 
     fn art(&self) -> Option<Frame> {
@@ -362,6 +377,7 @@ impl<'a> Video<'a> {
                     {
                         return Ok(frame);
                     }
+                    debug_log!("native frame unavailable, trying CLI");
                     ensure_preview_active(self.cancel)?;
                 }
                 self.extract(Target::Time(time, quick))
@@ -433,9 +449,10 @@ impl Batch {
                 .args(["-f", "image2", "-update", "1", "-atomic_writing", "1"])
                 .arg(job.dir.join(format!("{index}.jpg")));
         }
+        debug_log!("ffmpeg batch starting, frames={}", missing.len());
         job.child = Some(
             cmd.stdin(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(diagnostics::child_stderr())
                 .stdout(Stdio::null())
                 .spawn()?,
         );
@@ -446,7 +463,11 @@ impl Batch {
         let file = self.dir.join(format!("{index}.jpg"));
         while let Some(child) = self.child.as_mut() {
             ensure_preview_active(cancel)?;
-            if child.try_wait()?.is_some() {
+            if let Some(status) = child.try_wait()? {
+                debug_log!(
+                    "ffmpeg batch finished in {}ms, {status}",
+                    self.started.elapsed().as_millis()
+                );
                 self.child = None;
                 break;
             }
@@ -607,7 +628,10 @@ pub(super) fn selected(
     let video = Video::prepare(path, cancel)?;
     let key = CacheKey(video.dir.clone(), max);
     ensure_preview_active(cancel)?;
-    if !recent.contains(&key) {
+    if recent.contains(&key) {
+        debug_log!("preview memory cache hit");
+    } else {
+        debug_log!("preview memory cache miss, max={max}");
         render_panel(video, max, ready, emit)?;
     }
     Ok(key)
@@ -883,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires FILE_INDEXER_PREVIEW_LIB and FFmpeg with lavfi"]
+    #[ignore = "requires a compatible native bridge and FFmpeg with lavfi"]
     fn native_seeks_both_directions_and_cancels() -> Result<()> {
         let dir = env::temp_dir().join(format!(
             "file-indexer-native-{}-{}",

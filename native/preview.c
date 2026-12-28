@@ -6,6 +6,7 @@
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/time.h>
+#include <libavutil/log.h>
 #include <libswscale/swscale.h>
 
 #ifdef _WIN32
@@ -13,6 +14,13 @@
 #else
 #define EXPORT __attribute__((visibility("default")))
 #endif
+
+// Initialized once by Rust before any decoding worker sees the bridge.
+static int trace_enabled;
+EXPORT void fi_set_debug_v1(int enabled) {
+    trace_enabled = enabled;
+    av_log_set_level(enabled ? AV_LOG_WARNING : AV_LOG_QUIET);
+}
 
 enum { EDGE = 440, ALIGNMENT = 64, RGB_STRIDE = (EDGE * 3 + ALIGNMENT - 1) & ~(ALIGNMENT - 1) };
 
@@ -45,12 +53,16 @@ EXPORT void fi_close_v1(Preview *p) {
     free(p);
 }
 
+EXPORT int fi_compatible_v1(void) {
+    return (avformat_version() >> 16) == LIBAVFORMAT_VERSION_MAJOR &&
+           (avcodec_version() >> 16) == LIBAVCODEC_VERSION_MAJOR &&
+           (avutil_version() >> 16) == LIBAVUTIL_VERSION_MAJOR &&
+           (swscale_version() >> 16) == LIBSWSCALE_VERSION_MAJOR;
+}
+
 EXPORT Preview *fi_open_v1(const char *path, int (*cancelled)(const void *),
                            const void *token, double *seconds) {
-    if ((avformat_version() >> 16) != LIBAVFORMAT_VERSION_MAJOR ||
-        (avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR ||
-        (avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR ||
-        (swscale_version() >> 16) != LIBSWSCALE_VERSION_MAJOR) return NULL;
+    if (!fi_compatible_v1()) return NULL;
 
     Preview *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
@@ -64,9 +76,6 @@ EXPORT Preview *fi_open_v1(const char *path, int (*cancelled)(const void *),
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "protocol_whitelist", "file", 0);
     av_dict_set(&opts, "format_whitelist", "mov,matroska,avi,asf,mpeg,mpegts,flv,ogg", 0);
-#ifdef FI_TRACE
-    fprintf(stderr, "open video\n");
-#endif
     int status = avformat_open_input(&p->format, path, NULL, &opts);
     av_dict_free(&opts);
     if (status < 0 || avformat_find_stream_info(p->format, NULL) < 0) goto fail;
@@ -145,9 +154,7 @@ EXPORT int fi_read_v1(Preview *p, double seconds, double tolerance, uint8_t *rgb
         if (f->best_effort_timestamp != AV_NOPTS_VALUE) {
             double pts = ((double)f->best_effort_timestamp - start) * av_q2d(s->time_base);
             if (pts + tolerance + 0.000001 < seconds) continue;
-#ifdef FI_TRACE
-            fprintf(stderr, "target=%.3f actual=%.3f\n", seconds, pts);
-#endif
+            if (trace_enabled) fprintf(stderr, "[native] target=%.3f actual=%.3f\n", seconds, pts);
         }
         if (f->width <= 0 || f->height <= 0 || f->width > 16384 || f->height > 16384) return 0;
         int edge = f->width > f->height ? f->width : f->height;
