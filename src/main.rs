@@ -192,17 +192,58 @@ struct ScanState {
     saving: Option<(usize, usize)>,
 }
 
+#[derive(Clone)]
 struct PreviewTexture {
     texture: egui::TextureHandle,
 }
 
 enum PreviewEvent {
     Frame(CardPreviewPixels),
-    Finished(Option<String>),
+    Finished(Result<Option<video::CacheKey>>),
+}
+
+// TextureHandle::clone retains the existing texture without copying pixels.
+#[derive(Default)]
+struct RecentPreviews {
+    entries: VecDeque<(video::CacheKey, Vec<PreviewTexture>, usize)>,
+    bytes: usize,
+}
+
+impl RecentPreviews {
+    const LIMIT: usize = 32 * 1024 * 1024;
+
+    fn keys(&self) -> Vec<video::CacheKey> {
+        self.entries.iter().map(|entry| entry.0.clone()).collect()
+    }
+
+    // Called only for a successful, still-selected video. A hit comes back
+    // from the worker with a verified key and no newly decoded frames.
+    fn finish(&mut self, key: video::CacheKey, textures: &mut Vec<PreviewTexture>) {
+        if let Some(index) = self.entries.iter().position(|entry| entry.0 == key) {
+            let hit = self.entries.remove(index).unwrap();
+            textures.clone_from(&hit.1);
+            self.entries.push_back(hit);
+            return;
+        }
+        let bytes = textures.iter().map(|item| {
+            let [w, h] = item.texture.size();
+            w * h * 4
+        }).sum::<usize>();
+        if bytes == 0 || bytes > Self::LIMIT {
+            return;
+        }
+        while self.bytes + bytes > Self::LIMIT || self.entries.len() >= 16 {
+            let (_, _, freed) = self.entries.pop_front().unwrap();
+            self.bytes -= freed;
+        }
+        self.entries.push_back((key, textures.clone(), bytes));
+        self.bytes += bytes;
+    }
 }
 
 #[derive(Default)]
 struct SelectedPreviewState {
+    recent: RecentPreviews,
     selected_path: Option<String>,
     selected_extension: String,
     textures: Vec<PreviewTexture>,
@@ -403,7 +444,8 @@ impl FileIndexerApp {
         let image = self.is_image_extension(&extension);
         let video = self.is_video_extension(&extension);
         let max = self.ffmpeg_preview_settings.thumbnail_count;
-        let (sender, receiver) = mpsc::sync_channel(2);
+        let recent = self.selected_preview.recent.keys();
+        let (sender, receiver) = mpsc::sync_channel(12);
         let cancel = Arc::new(AtomicBool::new(false));
         let state = &mut self.selected_preview;
         state.selected_path = Some(path.clone());
@@ -421,15 +463,13 @@ impl FileIndexerApp {
             };
             let emit = |pixels| send(PreviewEvent::Frame(pixels));
             let result = if image {
-                render_image_preview(&path).and_then(emit)
+                render_image_preview(&path).and_then(emit).map(|_| None)
             } else if video {
-                // Let rapid keyboard navigation settle before opening a file.
-                thread::sleep(Duration::from_millis(120));
-                video::selected(&path, max, &cancel, emit)
+                video::selected(&path, max, &cancel, &recent, emit).map(Some)
             } else {
                 Err(anyhow::anyhow!("Unsupported preview type"))
             };
-            let _ = send(PreviewEvent::Finished(result.err().map(|e| e.to_string())));
+            let _ = send(PreviewEvent::Finished(result));
         }));
     }
 
@@ -485,6 +525,7 @@ impl FileIndexerApp {
     }
 
     fn clear_preview_cache(&mut self) {
+        self.selected_preview.recent = RecentPreviews::default();
         self.cancel_selection();
         self.clear_card_previews();
         match fs::remove_dir_all(preview_cache_root()) {
@@ -558,25 +599,38 @@ impl FileIndexerApp {
     fn poll_selected_preview_loaded(&mut self, ctx: &egui::Context) {
         let state = &mut self.selected_preview;
         let Some(receiver) = &state.receiver else { return };
-        match receiver.try_recv() {
-            Ok(PreviewEvent::Frame(pixels)) => {
-                let image = egui::ColorImage::from_rgba_unmultiplied(pixels.size, &pixels.rgba);
-                let texture = ctx.load_texture("preview", image, Default::default());
-                state.textures.push(PreviewTexture { texture });
-                ctx.request_repaint();
-            }
-            Ok(PreviewEvent::Finished(error)) => {
-                state.loading = false;
-                state.receiver = None;
-                state.error = error;
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                state.loading = false;
-                state.receiver = None;
-                state.error = Some("Preview unavailable".into());
+        // Drain already-decoded frames together, but yield on large sets.
+        let started = Instant::now();
+        for _ in 0..12 {
+            match receiver.try_recv() {
+                Ok(PreviewEvent::Frame(pixels)) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(pixels.size, &pixels.rgba);
+                    let texture = ctx.load_texture("preview", image, Default::default());
+                    state.textures.push(PreviewTexture { texture });
+                    if started.elapsed() >= Duration::from_millis(4) {
+                        break;
+                    }
+                }
+                Ok(PreviewEvent::Finished(result)) => {
+                    state.loading = false;
+                    state.receiver = None;
+                    match result {
+                        Ok(Some(key)) => state.recent.finish(key, &mut state.textures),
+                        Ok(None) => {}
+                        Err(err) => state.error = Some(err.to_string()),
+                    }
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    state.loading = false;
+                    state.receiver = None;
+                    state.error = Some("Preview unavailable".into());
+                    return;
+                }
             }
         }
+        ctx.request_repaint();
     }
 
     fn poll_card_previews_loaded(&mut self, ctx: &egui::Context) {
@@ -2544,5 +2598,45 @@ fn format_number(value: i64) -> String {
         format!("-{formatted}")
     } else {
         formatted
+    }
+}
+
+#[cfg(test)]
+mod recent_preview_tests {
+    use super::*;
+
+    fn key(index: usize, max: usize) -> video::CacheKey {
+        video::CacheKey(PathBuf::from(format!("video-{index}")), max)
+    }
+
+    #[test]
+    fn recent_hits_reuse_textures_and_update_eviction_order() {
+        let ctx = egui::Context::default();
+        let mut cache = RecentPreviews::default();
+        let pixels = egui::ColorImage::new([2, 2], vec![egui::Color32::WHITE; 4]);
+        let mut frames = vec![PreviewTexture {
+            texture: ctx.load_texture("example", pixels, Default::default()),
+        }];
+        for index in 0..16 {
+            cache.finish(key(index, 10), &mut frames);
+        }
+        let mut hit = Vec::new();
+        cache.finish(key(0, 10), &mut hit);
+        assert_eq!(hit[0].texture.id(), frames[0].texture.id());
+        cache.finish(key(16, 10), &mut frames);
+        assert!(cache.keys().contains(&key(0, 10)));
+        assert!(!cache.keys().contains(&key(1, 10)));
+        assert!(!cache.keys().contains(&key(0, 5)));
+        assert_eq!(cache.bytes, 16 * 2 * 2 * 4);
+        let image = egui::ColorImage::new([440, 440], vec![egui::Color32::WHITE; 440 * 440]);
+        let texture = ctx.load_texture("large", image, Default::default());
+        let mut large = vec![PreviewTexture { texture }; 60];
+        cache.finish(key(17, 60), &mut large);
+        assert!(!cache.keys().contains(&key(17, 60)));
+        large.truncate(30);
+        cache.finish(key(18, 30), &mut large);
+        cache.finish(key(19, 30), &mut large);
+        assert_eq!(cache.keys(), vec![key(19, 30)]);
+        assert!(cache.bytes <= RecentPreviews::LIMIT);
     }
 }

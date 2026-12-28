@@ -172,72 +172,81 @@ impl<'a> Video<'a> {
         })
     }
 
-    fn for_panel(
-        path: &'a str,
-        cancel: &'a AtomicBool,
-        max: usize,
-    ) -> Result<(Self, Option<native::Session<'a>>)> {
+    fn for_panel(mut self, ready: Instant) -> Result<(Self, Option<native::Session<'a>>)> {
+        if !self.dir.exists() {
+            wait_for_selection(ready, self.cancel)?;
+        }
         if native::enabled() {
-            let mut video = Self::prepare(path, cancel)?;
-            video.dir.push("native-v1");
-            video.native_cache = true;
-            // Fully cached selections don't need a decoder or a probe.
-            if let Some(duration) = fs::read_to_string(video.dir.join("duration"))
+            let dir = self.dir.join("native-v1");
+            // Read completed frames immediately. A partial cache can also
+            // supply the first frames before we open a decoder for the rest.
+            if let Some(duration) = fs::read_to_string(dir.join("duration"))
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
-                && duration.is_finite()
-                && duration > 0.
-                && slots(Some(duration), max)
-                    .iter()
-                    .all(|slot| video.dir.join(slot.name()).is_file())
+                .filter(|d| d.is_finite() && *d > 0.)
             {
-                video.info.duration = Some(duration);
-                return Ok((video, None));
+                self.dir = dir;
+                self.native_cache = true;
+                self.info.duration = Some(duration);
+                return Ok((self, None));
             }
-            if let Ok(session) = native::Session::open(path, cancel) {
-                video.info.duration = Some(session.duration);
-                video.store("duration", session.duration.to_string().as_bytes());
-                return Ok((video, Some(session)));
+            wait_for_selection(ready, self.cancel)?;
+            if let Ok(session) = native::Session::open(self.path, self.cancel) {
+                self.dir = dir;
+                self.native_cache = true;
+                self.info.duration = Some(session.duration);
+                self.store("duration", session.duration.to_string().as_bytes());
+                return Ok((self, Some(session)));
             }
-            ensure_preview_active(cancel)?;
+            ensure_preview_active(self.cancel)?;
         }
-        Ok((Self::open(path, cancel)?, None))
+        Ok((self.load_info(ready)?, None))
     }
 
     fn open(path: &'a str, cancel: &'a AtomicBool) -> Result<Self> {
-        let mut v = Self::prepare(path, cancel)?;
+        Self::prepare(path, cancel)?.load_info(Instant::now())
+    }
+
+    fn load_info(self, ready: Instant) -> Result<Self> {
+        let mut v = self;
+        let path = v.path;
+        let cancel = v.cancel;
         let file = v.dir.join("info.json");
         if let Some(info) = fs::read(file)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         {
             v.info = info;
-        } else if let Ok(info) = PROBE
-            .run(
-                &[
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v",
-                    "-show_entries",
-                    "stream=index,duration:stream_disposition=attached_pic:format=duration",
-                    "-of",
-                    "json",
-                    "-i",
-                    path,
-                ],
-                cancel,
-            )
-            .and_then(|raw| parse_probe(&raw))
-        {
-            if let Ok(bytes) = serde_json::to_vec(&info) {
-                v.store("info.json", &bytes);
+        } else {
+            wait_for_selection(ready, cancel)?;
+            if let Ok(info) = PROBE
+                .run(
+                    &[
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v",
+                        "-show_entries",
+                        "stream=index,duration:stream_disposition=attached_pic:format=duration",
+                        "-of",
+                        "json",
+                        "-i",
+                        path,
+                    ],
+                    cancel,
+                )
+                .and_then(|raw| parse_probe(&raw))
+            {
+                if let Ok(bytes) = serde_json::to_vec(&info) {
+                    v.store("info.json", &bytes);
+                }
+                v.info = info;
             }
-            v.info = info;
         }
         ensure_preview_active(cancel)?;
         #[cfg(windows)]
         if v.info.duration.is_none() {
+            wait_for_selection(ready, cancel)?;
             v.info.duration = super::load_media_duration_seconds(path)
                 .filter(|n| *n > 0)
                 .map(|d| d as f64);
@@ -574,13 +583,45 @@ fn slots(duration: Option<f64>, max: usize) -> Vec<Slot> {
         .collect()
 }
 
+// Combine the existing path/size/mtime fingerprint with the sample count.
+// Backend choice is fixed for the lifetime of the process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CacheKey(pub(super) PathBuf, pub(super) usize);
+
+fn wait_for_selection(ready: Instant, cancel: &AtomicBool) -> Result<()> {
+    ensure_preview_active(cancel)?;
+    if let Some(wait) = ready.checked_duration_since(Instant::now()) {
+        thread::sleep(wait);
+    }
+    ensure_preview_active(cancel)
+}
+
 pub(super) fn selected(
     path: &str,
     max: usize,
     cancel: &AtomicBool,
+    recent: &[CacheKey],
+    emit: impl FnMut(CardPreviewPixels) -> Result<()>,
+) -> Result<CacheKey> {
+    let ready = Instant::now() + Duration::from_millis(120);
+    let video = Video::prepare(path, cancel)?;
+    let key = CacheKey(video.dir.clone(), max);
+    ensure_preview_active(cancel)?;
+    if !recent.contains(&key) {
+        render_panel(video, max, ready, emit)?;
+    }
+    Ok(key)
+}
+
+fn render_panel(
+    video: Video<'_>,
+    max: usize,
+    ready: Instant,
     mut emit: impl FnMut(CardPreviewPixels) -> Result<()>,
 ) -> Result<()> {
-    let (video, mut session) = Video::for_panel(path, cancel, max)?;
+    let path = video.path;
+    let cancel = video.cancel;
+    let (video, mut session) = video.for_panel(ready)?;
     let mut previous = None;
     let mut count = 0;
     // Bound decoder memory and the command line for large custom frame counts.
@@ -592,8 +633,8 @@ pub(super) fn selected(
             let result = if let Some(frame) = cached {
                 Ok(frame)
             } else {
-                // A cached file can disappear or fail JPEG validation after
-                // the metadata check. Reopen the native decoder on demand.
+                // Debounce only the missing work, never reads of existing frames.
+                wait_for_selection(ready, cancel)?;
                 if video.native_cache && session.is_none() && batch.is_none() {
                     session = native::Session::open(path, cancel).ok();
                     ensure_preview_active(cancel)?;
@@ -736,7 +777,7 @@ mod tests {
         assert!(Frame::decode(vec![255, 216, 255, 217]).is_err());
         let cancel = AtomicBool::new(true);
         assert!(
-            selected("absent", 10, &cancel, |_| panic!())
+            selected("absent", 10, &cancel, &[], |_| panic!())
                 .unwrap_err()
                 .to_string()
                 .contains("cancelled")
@@ -870,6 +911,27 @@ mod tests {
         assert!(session.read(1., 0.).is_err());
         drop(session);
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn memory_hit_skips_extraction_and_changed_source_gets_a_new_key() -> Result<()> {
+        let path = env::temp_dir().join(format!(
+            "file-indexer-stamp-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, b"first")?;
+        let cancel = AtomicBool::new(false);
+        let name = path.to_str().unwrap();
+        let key = CacheKey(Video::prepare(name, &cancel)?.dir, 10);
+        let hit = selected(name, 10, &cancel, std::slice::from_ref(&key), |_| {
+            panic!("decoded a memory hit")
+        })?;
+        assert_eq!(key, hit);
+        fs::write(&path, b"different file size")?;
+        assert_ne!(Video::prepare(name, &cancel)?.dir, key.0);
+        fs::remove_file(path)?;
         Ok(())
     }
 }

@@ -40,7 +40,7 @@ Indexing, search, favorites, playlist export and image previews work without FFm
 
 Visible result cards first use a native Windows thumbnail when available, then try embedded cover art and finally a video frame. The preview panel uses one FFmpeg process per batch of up to ten uncached frames. Each timestamp uses a separate input seek. Frames appear in order as they become available. Failed or dark frames may require an extra process for a retry. Long sections favor a fast seek to a nearby keyframe. Very dark or repeated keyframes trigger a more precise seek. Sections with no visible image can be skipped.
 
-Scrolling past a card or changing the selection cancels pending video work. File Indexer caches metadata, artwork and individual completed frames so returning to a video can reuse partial results. Use **Options** to clear the cache.
+Scrolling past a card or changing the selection cancels pending video work. File Indexer caches metadata, artwork and individual completed frames so returning to a video can reuse partial results. Cached panel images skip the 120 ms delay used before starting extraction. The panel also keeps textures for up to 16 recent videos within an estimated 32 MiB budget. Reuse depends on the video path, file size, modification time and requested image count. Clearing the preview cache in **Options** removes both saved images and recent textures.
 
 ## Ubuntu Desktop
 

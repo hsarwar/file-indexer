@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "file-indexer"
-version = "0.1.13-preview.1"
+version = "0.1.13-preview.2"
 dependencies = [
  "anyhow",
  "chrono",
