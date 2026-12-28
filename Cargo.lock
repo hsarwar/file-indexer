@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "file-indexer"
-version = "0.1.12"
+version = "0.1.13-preview.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1098,6 +1098,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "libloading",
  "rusqlite",
  "serde",
  "serde_json",

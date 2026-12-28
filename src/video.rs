@@ -1,4 +1,6 @@
 //! Optional, demand-driven video work. No dependency from scanning or search.
+#[path = "native.rs"]
+mod native;
 use super::{CardPreviewPixels, ensure_preview_active, preview_cache_root};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -150,22 +152,60 @@ struct Video<'a> {
     cancel: &'a AtomicBool,
     dir: PathBuf,
     info: Info,
+    native_cache: bool,
 }
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 impl<'a> Video<'a> {
-    fn open(path: &'a str, cancel: &'a AtomicBool) -> Result<Self> {
+    fn prepare(path: &'a str, cancel: &'a AtomicBool) -> Result<Self> {
         ensure_preview_active(cancel)?;
         let meta = fs::metadata(path)?;
         let mut hash = DefaultHasher::new();
         (path, meta.len(), meta.modified().ok()).hash(&mut hash);
         let dir = preview_cache_root().join(format!("v8_{:016x}", hash.finish()));
-        let mut v = Self {
+        Ok(Self {
             path,
             cancel,
             dir,
             info: Info::default(),
-        };
+            native_cache: false,
+        })
+    }
+
+    fn for_panel(
+        path: &'a str,
+        cancel: &'a AtomicBool,
+        max: usize,
+    ) -> Result<(Self, Option<native::Session<'a>>)> {
+        if native::enabled() {
+            let mut video = Self::prepare(path, cancel)?;
+            video.dir.push("native-v1");
+            video.native_cache = true;
+            // Fully cached selections don't need a decoder or a probe.
+            if let Some(duration) = fs::read_to_string(video.dir.join("duration"))
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                && duration.is_finite()
+                && duration > 0.
+                && slots(Some(duration), max)
+                    .iter()
+                    .all(|slot| video.dir.join(slot.name()).is_file())
+            {
+                video.info.duration = Some(duration);
+                return Ok((video, None));
+            }
+            if let Ok(session) = native::Session::open(path, cancel) {
+                video.info.duration = Some(session.duration);
+                video.store("duration", session.duration.to_string().as_bytes());
+                return Ok((video, Some(session)));
+            }
+            ensure_preview_active(cancel)?;
+        }
+        Ok((Self::open(path, cancel)?, None))
+    }
+
+    fn open(path: &'a str, cancel: &'a AtomicBool) -> Result<Self> {
+        let mut v = Self::prepare(path, cancel)?;
         let file = v.dir.join("info.json");
         if let Some(info) = fs::read(file)
             .ok()
@@ -271,7 +311,7 @@ impl<'a> Video<'a> {
         if let Some(frame) = self.cached(&name) {
             return Ok(frame);
         }
-        self.resolve(slot, previous, None)
+        self.resolve(slot, previous, None, None)
     }
 
     fn resolve(
@@ -279,9 +319,13 @@ impl<'a> Video<'a> {
         slot: Slot,
         previous: Option<u64>,
         mut candidate: Option<Frame>,
+        mut session: Option<&mut native::Session<'_>>,
     ) -> Result<Frame> {
         let name = slot.name();
-        ensure!(FFMPEG.find().is_some(), "Install FFmpeg for video previews");
+        ensure!(
+            session.is_some() || FFMPEG.find().is_some(),
+            "Install FFmpeg for video previews"
+        );
         let mut best = None;
         // A coarse input seek avoids decoding the whole GOP. Use an accurate
         // seek on short sections and retry a repeated keyframe within its section.
@@ -302,11 +346,17 @@ impl<'a> Video<'a> {
         }
         for (time, quick) in attempts {
             ensure_preview_active(self.cancel)?;
-            let frame = match candidate
-                .take()
-                .map(Ok)
-                .unwrap_or_else(|| self.extract(Target::Time(time, quick)))
-            {
+            let frame = match candidate.take().map(Ok).unwrap_or_else(|| {
+                if let Some(decoder) = session.as_deref_mut() {
+                    if let Ok(frame) =
+                        decoder.read(time, if quick { slot.width * 0.5 } else { 0.0 })
+                    {
+                        return Ok(frame);
+                    }
+                    ensure_preview_active(self.cancel)?;
+                }
+                self.extract(Target::Time(time, quick))
+            }) {
                 Ok(f) => f,
                 Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
                     return Err(e);
@@ -530,7 +580,7 @@ pub(super) fn selected(
     cancel: &AtomicBool,
     mut emit: impl FnMut(CardPreviewPixels) -> Result<()>,
 ) -> Result<()> {
-    let video = Video::open(path, cancel)?;
+    let (video, mut session) = Video::for_panel(path, cancel, max)?;
     let mut previous = None;
     let mut count = 0;
     // Bound decoder memory and the command line for large custom frame counts.
@@ -542,7 +592,13 @@ pub(super) fn selected(
             let result = if let Some(frame) = cached {
                 Ok(frame)
             } else {
-                if batch.is_none() && index + 1 < group.len() {
+                // A cached file can disappear or fail JPEG validation after
+                // the metadata check. Reopen the native decoder on demand.
+                if video.native_cache && session.is_none() && batch.is_none() {
+                    session = native::Session::open(path, cancel).ok();
+                    ensure_preview_active(cancel)?;
+                }
+                if session.is_none() && batch.is_none() && index + 1 < group.len() {
                     let missing: Vec<_> = group
                         .iter()
                         .copied()
@@ -560,7 +616,7 @@ pub(super) fn selected(
                     Some(job) => job.take(index, cancel)?,
                     None => None,
                 };
-                video.resolve(slot, previous, candidate)
+                video.resolve(slot, previous, candidate, session.as_mut())
             };
             match result {
                 Ok(frame) => {
@@ -765,6 +821,7 @@ mod tests {
             dir: dir.clone(),
             cancel: &cancel,
             info: Info::default(),
+            native_cache: false,
         };
         let targets: Vec<_> = slots(Some(4.), 3).into_iter().enumerate().collect();
         let mut batch = Batch::start(&video, &targets)?;
@@ -780,6 +837,38 @@ mod tests {
         assert!(batch.take(0, &cancel).is_err());
         drop(batch);
         assert!(!work.exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FILE_INDEXER_PREVIEW_LIB and FFmpeg with lavfi"]
+    fn native_seeks_both_directions_and_cancels() -> Result<()> {
+        let dir = env::temp_dir().join(format!(
+            "file-indexer-native-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir)?;
+        let input = dir.join("red then blue.mp4");
+        let mut cmd = Command::new(FFMPEG.find().context("FFmpeg required to create sample")?);
+        #[cfg(windows)]
+        cmd.creation_flags(crate::CREATE_NO_WINDOW);
+        let status=cmd.args(["-nostdin","-v","error","-f","lavfi","-i",
+            "color=red:s=160x90:r=10:d=2[r];color=blue:s=160x90:r=10:d=2[b];[r][b]concat=n=2:v=1:a=0",
+            "-c:v","mpeg4","-g","10"]).arg(&input).status()?;
+        ensure!(status.success(), "Failed to generate test clip");
+        let cancel = AtomicBool::new(false);
+        let mut session = native::Session::open(input.to_str().unwrap(), &cancel)?;
+        assert!((session.duration - 4.).abs() < 0.1);
+        for (t, c) in [(3.2, 2), (0.4, 0), (2.1, 2)] {
+            let frame = session.read(t, 0.)?;
+            assert!(frame.pixels.rgba[c] > 200);
+            assert_eq!(frame.pixels.size, [440, 248]);
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(session.read(1., 0.).is_err());
+        drop(session);
         fs::remove_dir_all(dir)?;
         Ok(())
     }

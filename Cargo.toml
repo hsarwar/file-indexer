@@ -1,10 +1,11 @@
 [package]
 name = "file-indexer"
-version = "0.1.12"
+version = "0.1.13-preview.1"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0"
+libloading = "0.8.9"
 chrono = "0.4"
 dirs = "6.0"
 eframe = { version = "0.33", default-features = true }
